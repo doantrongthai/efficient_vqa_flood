@@ -173,8 +173,8 @@ def normalize_answer(raw_answer: Any, category: str = "", question: str = "") ->
 
     if s in {"high density", "high"}:
         return "high", False, None
-    if s in {"medium density", "medium", "moderate"}:
-        return "medium", False, None
+    if s in {"medium density", "medium", "moderate density", "moderate"}:
+        return "moderate", False, None
     if s in {"low density", "low"}:
         return "low", False, None
 
@@ -260,7 +260,7 @@ def infer_shared_task(question: str, category: str) -> Optional[str]:
 
     # Image-level flood presence
     if category == CanonicalCategory.IMAGE_CONDITION.value or "entire image" in q or "overall condition" in q or "is the image flooded" in q or "is this image flooded" in q:
-        if "non flooded" not in q and any(
+        if any(
             p in q
             for p in (
                 "is the image flooded",
@@ -271,6 +271,7 @@ def infer_shared_task(question: str, category: str) -> Optional[str]:
                 "condition of the image",
                 "current state of the area",
                 "mostly flooded",
+                "mostly non flooded",
                 "area flooded",
             )
         ):

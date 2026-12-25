@@ -97,15 +97,18 @@ def compute_consistency_metrics(preds: List[Prediction]) -> Dict[str, Any]:
     for _, items in by_img.items():
         tot = [p.pred_num for p in items if p.shared_task == "total_buildings" and p.pred_num is not None]
         fld = [p.pred_num for p in items if p.shared_task == "flooded_buildings" and p.pred_num is not None]
-        is_fl = [p.pred_answer for p in items if p.shared_task == "is_flooded"]
+        is_fl = [p for p in items if p.shared_task == "is_flooded"]
 
         if tot and fld:
             r1_checked += 1
             if round(fld[0]) <= round(tot[0]):
                 r1_ok += 1
         if is_fl and fld:
-            # Only fires strict implication when predicted no flood
-            if is_fl[0] == "no":
+            # Strict implication applies ONLY to presence/overall non-flooded questions
+            # (NOT "is the area mostly flooded?" where e.g. 1 flooded house out of 10 is valid!)
+            q_orig = (is_fl[0].original_question or is_fl[0].question).lower()
+            is_strict_non_flood = "mostly" not in q_orig
+            if is_strict_non_flood and is_fl[0].pred_answer == "no":
                 r2_checked += 1
                 if round(fld[0]) == 0:
                     r2_ok += 1

@@ -34,6 +34,7 @@ class Prediction:
     preprocess_ms: float = 0.0
     encode_ms: float = 0.0
     head_or_decode_ms: float = 0.0
+    original_question: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -91,6 +92,7 @@ def make_prediction(
         preprocess_ms=float(preprocess_ms),
         encode_ms=float(encode_ms),
         head_or_decode_ms=float(head_or_decode_ms),
+        original_question=str(sample.meta.get("original_question", sample.question)),
     )
 
 

@@ -122,9 +122,9 @@ def export_run_tables(summary: Dict[str, Any], out_dir: str | Path) -> Dict[str,
         "\\centering",
         "\\small",
         f"\\caption{{Per-category results for \\textbf{{{_tex_escape(summary.get('model_name', ''))}}} on {_tex_escape(summary.get('eval_dataset_name') or summary.get('dataset_name', ''))} ({summary.get('run_mode', '')}).}}",
-        "\\begin{tabular}{lrrrrrrr}",
+        "\\begin{tabular}{lrrrrrrrr}",
         "\\toprule",
-        "Category & $n$ & Acc (\\%) & 95\\% CI & F1-Macro (\\%) & $\\pm$1 Acc (\\%) & RMSE $\\downarrow$ & MAE $\\downarrow$ \\\\",
+        "Category & $n$ & Acc (\\%) & 95\\% CI & Pr (\\%) & Rec (\\%) & F1 (\\%) & RMSE $\\downarrow$ & MAE $\\downarrow$ \\\\",
         "\\midrule",
     ]
     for r in cat_rows:
@@ -135,7 +135,8 @@ def export_run_tables(summary: Dict[str, Any], out_dir: str | Path) -> Dict[str,
         )
         tex_lines.append(
             f"{_tex_escape(r['category'])} & {r['n']} & {_fmt_pct(r['accuracy'])} & {ci_str} & "
-            f"{_fmt_pct(r['f1_macro'])} & {_fmt_pct(r['within_1_acc'])} & {_fmt_num(r['rmse'])} & {_fmt_num(r['mae'])} \\\\"
+            f"{_fmt_pct(r['precision_macro'])} & {_fmt_pct(r['recall_macro'])} & {_fmt_pct(r['f1_macro'])} & "
+            f"{_fmt_num(r['rmse'])} & {_fmt_num(r['mae'])} \\\\"
         )
     acc_ci = ci.get("overall_accuracy", {})
     ov_ci_str = (
@@ -147,7 +148,8 @@ def export_run_tables(summary: Dict[str, Any], out_dir: str | Path) -> Dict[str,
         [
             "\\midrule",
             f"\\textbf{{Overall}} & {m['n_total']} & \\textbf{{{_fmt_pct(m['overall_accuracy'])}}} & {ov_ci_str} & "
-            f"{_fmt_pct(m['non_counting'].get('f1_macro'))} & {_fmt_pct(m['counting'].get('within_1_acc'))} & "
+            f"{_fmt_pct(m['non_counting'].get('precision_macro'))} & {_fmt_pct(m['non_counting'].get('recall_macro'))} & "
+            f"{_fmt_pct(m['non_counting'].get('f1_macro'))} & "
             f"{_fmt_num(m['counting'].get('rmse'))} & {_fmt_num(m['counting'].get('mae'))} \\\\",
             "\\bottomrule",
             "\\end{tabular}",

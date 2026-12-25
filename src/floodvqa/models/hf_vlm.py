@@ -30,7 +30,7 @@ def _format_concise_prompt(sample: VQASample) -> str:
     if sample.category == "environment_type":
         return f"{sample.question}\nReply with only 'rural' or 'urban/peri-urban'."
     if sample.category == "density_estimation":
-        return f"{sample.question}\nReply with only 'low', 'medium', or 'high'."
+        return f"{sample.question}\nReply with only 'low', 'moderate', or 'high'."
     return f"{sample.question}\nAnswer concisely with a short word or phrase."
 
 
