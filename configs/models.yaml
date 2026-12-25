@@ -68,7 +68,7 @@ models:
     text_backbone: "sentence-transformers/all-MiniLM-L6-v2"
     fusion_op: "mul"
     dual_head: true
-    img_size: 256
+    img_size: 224
     hidden_dim: 384
     dropout: 0.2
     freeze_vision: false
@@ -81,7 +81,7 @@ models:
     display_name: "ViLT-B/32 (VQA)"
     backend: "vilt"
     hf_model_id: "dandelin/vilt-b32-finetuned-vqa"
-    img_size: 384
+    img_size: 224
     edge_friendly: true
     reference: "FloodNet (Kane & Khose 2022) & AIFloodSense (Simantiris et al. 2026)"
 
@@ -90,6 +90,7 @@ models:
     display_name: "BLIP-2 OPT-2.7B (LoRA/NF4)"
     backend: "blip2"
     hf_model_id: "Salesforce/blip2-opt-2.7b"
+    img_size: 224
     load_in_4bit: true
     lora_target_modules: ["q_proj", "v_proj"]
     max_new_tokens: 16
@@ -101,6 +102,7 @@ models:
     display_name: "SmolVLM-500M-Instruct"
     backend: "smolvlm"
     hf_model_id: "HuggingFaceTB/SmolVLM-500M-Instruct"
+    img_size: 224
     load_in_4bit: false
     lora_target_modules: ["q_proj", "k_proj", "v_proj", "o_proj"]
     max_new_tokens: 16
@@ -111,6 +113,7 @@ models:
     display_name: "SmolVLM-Instruct (2B)"
     backend: "smolvlm"
     hf_model_id: "HuggingFaceTB/SmolVLM-Instruct"
+    img_size: 224
     load_in_4bit: true
     lora_target_modules: ["q_proj", "k_proj", "v_proj", "o_proj"]
     max_new_tokens: 16
@@ -121,6 +124,7 @@ models:
     display_name: "Qwen2-VL-2B-Instruct"
     backend: "qwen_vl"
     hf_model_id: "Qwen/Qwen2-VL-2B-Instruct"
+    img_size: 224
     load_in_4bit: true
     lora_target_modules: ["q_proj", "k_proj", "v_proj", "o_proj"]
     max_new_tokens: 16
@@ -132,6 +136,7 @@ models:
     display_name: "Qwen2.5-VL-3B-Instruct"
     backend: "qwen_vl"
     hf_model_id: "Qwen/Qwen2.5-VL-3B-Instruct"
+    img_size: 224
     load_in_4bit: true
     lora_target_modules: ["q_proj", "k_proj", "v_proj", "o_proj"]
     max_new_tokens: 16
@@ -143,6 +148,7 @@ models:
     display_name: "Qwen2.5-VL-7B-Instruct (4-bit ref)"
     backend: "qwen_vl"
     hf_model_id: "Qwen/Qwen2.5-VL-7B-Instruct"
+    img_size: 224
     load_in_4bit: true
     lora_target_modules: ["q_proj", "k_proj", "v_proj", "o_proj"]
     max_new_tokens: 16

@@ -21,6 +21,16 @@ from floodvqa.models.fusion_baseline import _count_torch_params
 from floodvqa.schema import VQASample
 
 
+from PIL import Image
+
+
+def _resize_to_target(img: Image.Image, img_size: int) -> Image.Image:
+    """Enforce uniform image resolution across ALL models for fair benchmarking (default 224x224)."""
+    if img.size != (img_size, img_size):
+        return img.resize((img_size, img_size), Image.BICUBIC)
+    return img
+
+
 def _format_concise_prompt(sample: VQASample) -> str:
     """Short, deterministic instruction yielding parseable answers for exact-match & counting."""
     if sample.is_counting:
@@ -54,6 +64,7 @@ class ViLTModel(BaseVQAModel):
         super().__init__(model_name, preset, cfg, device)
         self.processor = None
         self.model = None
+        self.img_size = int(preset.get("img_size", 224))
         self.id2label: Dict[int, str] = {}
 
     def _ensure_loaded(self):
@@ -63,6 +74,8 @@ class ViLTModel(BaseVQAModel):
 
         mid = self.preset["hf_model_id"]
         self.processor = ViltProcessor.from_pretrained(mid)
+        if hasattr(self.processor, "image_processor"):
+            self.processor.image_processor.do_resize = False
         self.model = ViltForQuestionAnswering.from_pretrained(mid).to(self.device)
         self.id2label = {int(k): str(v) for k, v in self.model.config.id2label.items()}
 
@@ -95,7 +108,7 @@ class ViLTModel(BaseVQAModel):
             steps = 0
             for start in range(0, len(rng), bs):
                 batch_s = [trainable[i] for i in rng[start : start + bs]]
-                imgs = [s.load_image() for s in batch_s]
+                imgs = [_resize_to_target(s.load_image(), self.img_size) for s in batch_s]
                 qs = [s.question for s in batch_s]
                 enc = self.processor(imgs, qs, return_tensors="pt", padding=True, truncation=True).to(self.device)
                 targets = torch.zeros((len(batch_s), len(self.id2label)), device=self.device)
@@ -132,7 +145,7 @@ class ViLTModel(BaseVQAModel):
         preds: List[Prediction] = []
         for s in samples:
             t0 = time.perf_counter()
-            enc = self.processor(s.load_image(), s.question, return_tensors="pt", truncation=True).to(self.device)
+            enc = self.processor(_resize_to_target(s.load_image(), self.img_size), s.question, return_tensors="pt", truncation=True).to(self.device)
             t1 = time.perf_counter()
             logits = self.model(**enc).logits
             probs = F.softmax(logits[0].float(), dim=-1)
@@ -187,6 +200,7 @@ class _GenerativeHFVLMBase(BaseVQAModel):
         super().__init__(model_name, preset, cfg, device)
         self.processor = None
         self.model = None
+        self.img_size = int(preset.get("img_size", 224))
         self.max_new_tokens = int(preset.get("max_new_tokens", 16))
         self.use_4bit = (
             bool(cfg.load_in_4bit) if cfg.load_in_4bit is not None else bool(preset.get("load_in_4bit", False))
@@ -387,13 +401,13 @@ class BLIP2Model(_GenerativeHFVLMBase):
 
     def _prepare_infer_inputs(self, sample: VQASample) -> Dict[str, Any]:
         prompt = f"Question: {_format_concise_prompt(sample)} Answer:"
-        inputs = self.processor(images=sample.load_image(), text=prompt, return_tensors="pt")
+        inputs = self.processor(images=_resize_to_target(sample.load_image(), self.img_size), text=prompt, return_tensors="pt")
         return self._move_inputs(inputs)
 
     def _prepare_train_inputs(self, sample: VQASample) -> Dict[str, Any]:
         prompt = f"Question: {_format_concise_prompt(sample)} Answer:"
         full_text = f"{prompt} {sample.answer}"
-        inputs = self.processor(images=sample.load_image(), text=full_text, return_tensors="pt")
+        inputs = self.processor(images=_resize_to_target(sample.load_image(), self.img_size), text=full_text, return_tensors="pt")
         p_ids = self.processor.tokenizer(prompt, return_tensors="pt")["input_ids"]
         labels = inputs["input_ids"].clone()
         labels[:, : min(labels.shape[1], p_ids.shape[1])] = -100
@@ -412,6 +426,8 @@ class SmolVLMModel(_GenerativeHFVLMBase):
 
         mid = self.preset["hf_model_id"]
         self.processor = AutoProcessor.from_pretrained(mid)
+        if hasattr(self.processor, "image_processor") and hasattr(self.processor.image_processor, "do_image_splitting"):
+            self.processor.image_processor.do_image_splitting = False
         kwargs: Dict[str, Any] = {"device_map": "auto"} if self.device == "cuda" else {}
         qcfg = self._quant_config()
         if qcfg is not None:
@@ -433,11 +449,11 @@ class SmolVLMModel(_GenerativeHFVLMBase):
             }
         ]
         prompt = self.processor.apply_chat_template(messages, add_generation_prompt=True)
-        inputs = self.processor(text=prompt, images=[sample.load_image()], return_tensors="pt")
+        inputs = self.processor(text=prompt, images=[_resize_to_target(sample.load_image(), self.img_size)], return_tensors="pt")
         return self._move_inputs(inputs)
 
     def _prepare_train_inputs(self, sample: VQASample) -> Dict[str, Any]:
-        img = sample.load_image()
+        img = _resize_to_target(sample.load_image(), self.img_size)
         prompt_msgs = [
             {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": _format_concise_prompt(sample)}]}
         ]
@@ -467,7 +483,14 @@ class QwenVLModel(_GenerativeHFVLMBase):
         else:
             from transformers import Qwen2VLForConditionalGeneration as QwenCls
 
-        self.processor = AutoProcessor.from_pretrained(mid)
+        try:
+            self.processor = AutoProcessor.from_pretrained(
+                mid,
+                min_pixels=self.img_size * self.img_size,
+                max_pixels=self.img_size * self.img_size,
+            )
+        except TypeError:
+            self.processor = AutoProcessor.from_pretrained(mid)
         kwargs: Dict[str, Any] = {"device_map": "auto"} if self.device == "cuda" else {}
         qcfg = self._quant_config()
         if qcfg is not None:
@@ -479,7 +502,7 @@ class QwenVLModel(_GenerativeHFVLMBase):
             self.model = self.model.to(self.device)
 
     def _prepare_infer_inputs(self, sample: VQASample) -> Dict[str, Any]:
-        img = sample.load_image()
+        img = _resize_to_target(sample.load_image(), self.img_size)
         messages = [
             {
                 "role": "user",
@@ -494,7 +517,7 @@ class QwenVLModel(_GenerativeHFVLMBase):
         return self._move_inputs(inputs)
 
     def _prepare_train_inputs(self, sample: VQASample) -> Dict[str, Any]:
-        img = sample.load_image()
+        img = _resize_to_target(sample.load_image(), self.img_size)
         prompt_msgs = [
             {
                 "role": "user",
