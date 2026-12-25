@@ -12,7 +12,7 @@ Modular, **A\*/Q1-ready Edge VQA benchmark framework** for **FloodNet-VQA** and 
 
 - **One-cell switchboard** (Colab Notebook Cell 1): change `DATASET_NAME`, `MODEL_NAME`, `RUN_MODE` (`zero_shot` / `train_and_eval`), optional `EVAL_DATASET_NAME` (cross-dataset!), or `USE_CV=True` (5-fold CV for AIFloodSense) → **Run All**.
 - **2 clean datasets** (`DATASET_NAME`):
-  - `floodnet`: **FloodNet-VQA** — auto-downloads the verified public complete-GT split (`ljx620/FloodNet-VQA`, 334 MB, **9,537 QA pairs**: `train: 5,898`, `val: 1,806`, `test: 1,833`, 224×224 JPEG). Optionally pass `LOCAL_DATASET_DIR` to load official full-res **FloodNet-VQA V2.0** (10,480 QA pairs) from [BinaLab/FloodNet-VQA](https://github.com/BinaLab/FloodNet-VQA) using the same `floodnet` name.
+  - `floodnet`: **FloodNet-VQA** — verified **1:1 exact match** with the official [BinaLab/FloodNet-VQA](https://github.com/BinaLab/FloodNet-VQA) Dropbox release (`data.zip`, 68.9 MB): **2,188 images** (`1,364 / 413 / 411`), **9,537 QA pairs** (`train: 5,898`, `val: 1,806`, `test: 1,833`), all **7 question types**, **224×224 RGB** (`Original_Image_Final_Reshape`). *(Pass `LOCAL_DATASET_DIR` if you prefer loading the extracted BinaLab Dropbox folder directly.)*
   - `aifloodsense`: **AIFloodSense-VQA** — auto-downloads from [official Google Drive](https://sites.google.com/site/costaspanagiotakis/research/aifloodsense) (`gdown`) or Kaggle (`cpanag/aifloodsense`) fallback with schema auto-discovery.
 - **Cross-dataset alignment** on the 3 shared semantic tasks: `total_buildings`, `flooded_buildings`, `is_flooded`.
 - **Edge-ready model zoo** (`configs/models.yaml`):
@@ -70,7 +70,7 @@ python scripts/aggregate_results.py --outputs-dir ./outputs --dataset-filter flo
 
 ## Important Dataset Caveats for Paper Writing
 
-1. **`floodnet`** default auto-download uses **224×224 resized images** (334 MB, full GT in all 3 splits) — ideal for lightweight Edge VQA & fast Colab T4 runs; disclose this resolution explicitly in the paper, or pass `--local-dir` pointing to the official full-res BinaLab V2.0 folder.
+1. **`floodnet`** (`ljx620/FloodNet-VQA`) was **verified sample-for-sample against the official `BinaLab/FloodNet-VQA` Dropbox release (`data.zip`)**: both have **2,188 images** (`1,364 / 413 / 411`), **9,537 QA pairs** (`5,898 / 1,806 / 1,833`), 7 question types, and **224×224 RGB** (`Original_Image_Final_Reshape`). Note that the SAM-VQA paper text mentions 10,480 QA / 2,348 images, whereas the publicly released official archive contains 9,537 QA / 2,188 images — report the exact released split count when benchmarking.
 2. **AIFloodSense** has **43 test images** in the official VQA split (~2.3% swing per image). Always report **5-fold CV on the 294 images** (or multi-seed + 95% bootstrap CI) alongside the official split.
 3. **Cross-dataset** only compares the 3 overlapping semantic tasks (`total_buildings`, `flooded_buildings`, `is_flooded`).
 
@@ -85,7 +85,7 @@ python scripts/aggregate_results.py --outputs-dir ./outputs --dataset-filter flo
 - [x] **Edge Deployment Profiling**: `batch_size=1` warmup + timed breakdown (`preprocess`, `encode`, `head/decode`), `p50/p95/p99` latency, throughput, Peak VRAM/RSS, best-effort FLOPs (`FlopCounterMode`), and GPU energy (`mJ/query` via `pynvml`).
 - [x] **Trustworthiness & Consistency**: Cross-question logic consistency rate (`flooded_buildings <= total_buildings`, `is_flooded=no => flooded_buildings=0`), 15-bin `ECE`, `Brier`, and `AURC` (risk–coverage).
 - [x] **Publication Artifacts**: Auto-exported LaTeX `booktabs` tables (`table_per_category.tex`, `master_comparison.tex` with `\textbf{}` best highlighting) + 300 DPI PNG/PDF figures (including training curve & Pareto front).
-- [ ] **Manual Verification Needed Before Paper Submission**: Run final **full-res** numbers on official BinaLab FloodNet-VQA V2.0 via `--local-dir` (or explicitly disclose `224×224` resolution for Edge benchmarking), and re-time Edge latency on the exact target hardware (e.g., Jetson Orin / T4 / laptop CPU) with `batch_size=1`.
+- [ ] **Manual Verification Needed Before Paper Submission**: Run live end-to-end training/eval on Colab T4 (and verify AIFloodSense downloaded split matches 294 images: 251/43), tune baseline hyperparameters fairly on `val`, disclose precision (`FP16` vs `NF4 4-bit`) & input resolution per model, and re-time Edge latency on the exact target hardware (`batch_size=1`).
 
 ---
 

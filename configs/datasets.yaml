@@ -7,11 +7,11 @@ datasets:
     adapter: "floodnet"
     hf_repo: "ljx620/FloodNet-VQA"
     official_url: "https://github.com/BinaLab/FloodNet-VQA"
-    resolution_note: "Default auto-download: 9,537 QA pairs (train 5,898 / val 1,806 / test 1,833), full GT in all 3 splits, 224x224 JPEG (334 MB). Pass LOCAL_DATASET_DIR to load official full-res BinaLab V2.0 instead."
+    resolution_note: "Verified 1:1 match with official BinaLab/FloodNet-VQA Dropbox release (data.zip, 68.9 MB): 2,188 images (1,364/413/411), 9,537 QA pairs (5,898/1,806/1,833), 7 question types, 224x224 RGB (Original_Image_Final_Reshape)."
     default_splits: ["train", "val", "test"]
     has_val_split: true
     shared_cross_dataset_supported: true
-    counting_max_range: 50
+    counting_max_range: 51
     citation_key: "Rahnemoonfar2021_Sarkar2023"
 
   aifloodsense:
