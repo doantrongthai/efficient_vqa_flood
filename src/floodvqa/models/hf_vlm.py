@@ -22,6 +22,7 @@ from floodvqa.schema import VQASample
 
 
 from PIL import Image
+from tqdm.auto import tqdm
 
 
 def _resize_to_target(img: Image.Image, img_size: int) -> Image.Image:
@@ -106,7 +107,8 @@ class ViLTModel(BaseVQAModel):
             random.Random(self.cfg.seed + ep).shuffle(rng)
             total_loss = 0.0
             steps = 0
-            for start in range(0, len(rng), bs):
+            pbar = tqdm(range(0, len(rng), bs), desc=f"[{self.model_name}] Ep {ep}/{self.cfg.epochs}", leave=False)
+            for start in pbar:
                 batch_s = [trainable[i] for i in rng[start : start + bs]]
                 imgs = [_resize_to_target(s.load_image(), self.img_size) for s in batch_s]
                 qs = [s.question for s in batch_s]
@@ -121,6 +123,7 @@ class ViLTModel(BaseVQAModel):
                 optimizer.step()
                 total_loss += float(out.loss.detach().cpu())
                 steps += 1
+                pbar.set_postfix(loss=f"{total_loss / steps:.4f}")
             ep_info: Dict[str, Any] = {"epoch": ep, "train_loss": round(total_loss / max(1, steps), 5)}
             if val_samples:
                 vp = self.predict(val_samples)
@@ -130,7 +133,7 @@ class ViLTModel(BaseVQAModel):
                     best_acc = vacc
                     best_state = {k: v.detach().cpu().clone() for k, v in self.model.state_dict().items()}
             history.append(ep_info)
-            print(f"[{self.model_name}] Epoch {ep}/{self.cfg.epochs} | {ep_info}")
+            print(f"[{self.model_name}] Epoch {ep}/{self.cfg.epochs} | {ep_info}", flush=True)
 
         if best_state is not None:
             self.model.load_state_dict({k: v.to(self.device) for k, v in best_state.items()})
@@ -143,7 +146,8 @@ class ViLTModel(BaseVQAModel):
         assert self.model is not None and self.processor is not None
         self.model.eval()
         preds: List[Prediction] = []
-        for s in samples:
+        it = tqdm(samples, desc=f"[{self.model_name}] Eval", leave=False) if len(samples) >= 8 else samples
+        for s in it:
             t0 = time.perf_counter()
             enc = self.processor(_resize_to_target(s.load_image(), self.img_size), s.question, return_tensors="pt", truncation=True).to(self.device)
             t1 = time.perf_counter()
@@ -284,7 +288,8 @@ class _GenerativeHFVLMBase(BaseVQAModel):
             running_loss = 0.0
             optimizer.zero_grad(set_to_none=True)
 
-            for step, idx in enumerate(order, start=1):
+            pbar = tqdm(enumerate(order, start=1), total=len(order), desc=f"[{self.model_name}] Ep {ep}/{self.cfg.epochs}", leave=False)
+            for step, idx in pbar:
                 batch = self._prepare_train_inputs(train_samples[idx])
                 out = self.model(**batch)
                 loss = out.loss / accum
@@ -294,6 +299,7 @@ class _GenerativeHFVLMBase(BaseVQAModel):
                     torch.nn.utils.clip_grad_norm_(params, self.cfg.max_grad_norm)
                     optimizer.step()
                     optimizer.zero_grad(set_to_none=True)
+                pbar.set_postfix(loss=f"{running_loss / step:.4f}")
 
             ep_info: Dict[str, Any] = {
                 "epoch": ep,
@@ -305,7 +311,7 @@ class _GenerativeHFVLMBase(BaseVQAModel):
                 vp = self.predict(val_samples[: min(len(val_samples), 150)])
                 ep_info["val_acc_subset"] = round(sum(1 for p in vp if p.correct) / max(1, len(vp)), 5)
             history.append(ep_info)
-            print(f"[{self.model_name}] Epoch {ep}/{self.cfg.epochs} | {ep_info}")
+            print(f"[{self.model_name}] Epoch {ep}/{self.cfg.epochs} | {ep_info}", flush=True)
 
         self.train_history = history
         return {"trained": True, "epochs": self.cfg.epochs, "history": history}
@@ -318,7 +324,8 @@ class _GenerativeHFVLMBase(BaseVQAModel):
         if hasattr(self.model, "config") and hasattr(self.model.config, "use_cache"):
             self.model.config.use_cache = True
         preds: List[Prediction] = []
-        for s in samples:
+        it = tqdm(samples, desc=f"[{self.model_name}] Eval", leave=False) if len(samples) >= 2 else samples
+        for s in it:
             t0 = time.perf_counter()
             inputs = self._prepare_infer_inputs(s)
             prompt_len = int(inputs["input_ids"].shape[1])

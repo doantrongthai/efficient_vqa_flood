@@ -25,6 +25,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
+from tqdm.auto import tqdm
 
 from floodvqa.data.transforms import build_eval_transform, build_train_transform
 from floodvqa.models.base import BaseVQAModel, Prediction, make_prediction, register_model
@@ -244,7 +245,8 @@ class ProposedEdgeVQAModel(BaseVQAModel):
             running_loss = 0.0
             n_batches = 0
 
-            for batch in tr_loader:
+            pbar = tqdm(tr_loader, desc=f"[{self.model_name}] Ep {ep}/{self.cfg.epochs}", leave=False)
+            for batch in pbar:
                 pv = batch["pixel_values"].to(self.device)
                 ids = batch["input_ids"].to(self.device)
                 mask = batch["attention_mask"].to(self.device)
@@ -290,6 +292,7 @@ class ProposedEdgeVQAModel(BaseVQAModel):
                 scheduler.step()
                 running_loss += float(loss.detach().cpu())
                 n_batches += 1
+                pbar.set_postfix(loss=f"{running_loss / n_batches:.4f}")
 
             ep_info: Dict[str, Any] = {
                 "epoch": ep,
@@ -304,7 +307,7 @@ class ProposedEdgeVQAModel(BaseVQAModel):
                     best_score = vacc
                     best_state = {k: v.detach().cpu().clone() for k, v in self.net.state_dict().items()}
             history.append(ep_info)
-            print(f"[{self.model_name}] Epoch {ep}/{self.cfg.epochs} | {ep_info}")
+            print(f"[{self.model_name}] Epoch {ep}/{self.cfg.epochs} | {ep_info}", flush=True)
 
         if best_state is not None:
             self.net.load_state_dict({k: v.to(self.device) for k, v in best_state.items()})
@@ -326,7 +329,8 @@ class ProposedEdgeVQAModel(BaseVQAModel):
         preds: List[Prediction] = []
         offset = 0
 
-        for batch in loader:
+        it = tqdm(loader, desc=f"[{self.model_name}] Eval", leave=False) if len(samples) >= 32 else loader
+        for batch in it:
             t0 = time.perf_counter()
             pv = batch["pixel_values"].to(self.device)
             ids = batch["input_ids"].to(self.device)
