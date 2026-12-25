@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+message: "If you use this benchmark repository in your research, please cite it."
+title: "efficient_vqa_flood: A Modular Edge VQA Benchmark for FloodNet and AIFloodSense"
+type: software
+authors:
+  - family-names: "Doan"
+    given-names: "Trong Thai"
+repository-code: "https://github.com/doantrongthai/efficient_vqa_flood"
+license: MIT
+version: "0.1.0"
+date-released: "2026-12-26"
+keywords:
+  - visual-question-answering
+  - flood-assessment
+  - edge-ai
+  - remote-sensing
+  - benchmark
+  - floodnet
+  - aifloodsense

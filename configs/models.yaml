@@ -1,0 +1,164 @@
+# Canonical Model Preset Registry
+# Switch MODEL_NAME in Colab Cell 1 or CLI --model <key>
+# Groups: sanity | efficient_fusion | edge_vlm | heavy_ref | proposed
+
+models:
+  # --- Tier 1: Sanity Baselines (zero-GPU) ---
+  majority_class:
+    group: "sanity"
+    display_name: "Majority / Mean Baseline"
+    backend: "majority"
+    supports_finetune: false
+    edge_friendly: true
+
+  # --- Tier 2/3: Lightweight Non-LLM Fusion Baselines (~30M-120M params) ---
+  convnext_tiny_distilbert_mul:
+    group: "efficient_fusion"
+    display_name: "ConvNeXt-Tiny + DistilBERT (Mul)"
+    backend: "fusion"
+    vision_backbone: "convnext_tiny.fb_in22k_ft_in1k"
+    text_backbone: "distilbert-base-uncased"
+    fusion_op: "mul"
+    dual_head: true
+    img_size: 224
+    hidden_dim: 512
+    dropout: 0.2
+    freeze_vision: false
+    freeze_text: false
+    edge_friendly: true
+    reference: "Adapted lightweight variant of Kane & Khose (2022)"
+
+  resnet50_roberta_mul:
+    group: "efficient_fusion"
+    display_name: "ResNet50 + RoBERTa-Base (Mul)"
+    backend: "fusion"
+    vision_backbone: "resnet50"
+    text_backbone: "roberta-base"
+    fusion_op: "mul"
+    dual_head: true
+    img_size: 224
+    hidden_dim: 512
+    dropout: 0.2
+    freeze_vision: false
+    freeze_text: false
+    edge_friendly: true
+    reference: "Kane & Khose (2022) efficient baseline"
+
+  mobilenetv4_minilm_mul:
+    group: "efficient_fusion"
+    display_name: "MobileNetV4-S + MiniLM-L6 (Mul)"
+    backend: "fusion"
+    vision_backbone: "mobilenetv4_conv_small.e2400_r224_in1k"
+    text_backbone: "sentence-transformers/all-MiniLM-L6-v2"
+    fusion_op: "mul"
+    dual_head: true
+    img_size: 224
+    hidden_dim: 384
+    dropout: 0.2
+    freeze_vision: false
+    freeze_text: false
+    edge_friendly: true
+    reference: "Ultra-light edge non-LLM baseline"
+
+  fastvit_minilm_mul:
+    group: "efficient_fusion"
+    display_name: "FastViT-T8 + MiniLM-L6 (Mul)"
+    backend: "fusion"
+    vision_backbone: "fastvit_t8.apple_in1k"
+    text_backbone: "sentence-transformers/all-MiniLM-L6-v2"
+    fusion_op: "mul"
+    dual_head: true
+    img_size: 256
+    hidden_dim: 384
+    dropout: 0.2
+    freeze_vision: false
+    freeze_text: false
+    edge_friendly: true
+
+  # --- Tier 2/4: Classic VLM & Edge VLM Baselines (T4 16GB compatible) ---
+  vilt_b32:
+    group: "edge_vlm"
+    display_name: "ViLT-B/32 (VQA)"
+    backend: "vilt"
+    hf_model_id: "dandelin/vilt-b32-finetuned-vqa"
+    img_size: 384
+    edge_friendly: true
+    reference: "FloodNet (Kane & Khose 2022) & AIFloodSense (Simantiris et al. 2026)"
+
+  blip2_opt_2_7b:
+    group: "edge_vlm"
+    display_name: "BLIP-2 OPT-2.7B (LoRA/NF4)"
+    backend: "blip2"
+    hf_model_id: "Salesforce/blip2-opt-2.7b"
+    load_in_4bit: true
+    lora_target_modules: ["q_proj", "v_proj"]
+    max_new_tokens: 16
+    edge_friendly: false
+    reference: "AIFloodSense (Simantiris et al. 2026)"
+
+  smolvlm_500m:
+    group: "edge_vlm"
+    display_name: "SmolVLM-500M-Instruct"
+    backend: "smolvlm"
+    hf_model_id: "HuggingFaceTB/SmolVLM-500M-Instruct"
+    load_in_4bit: false
+    lora_target_modules: ["q_proj", "k_proj", "v_proj", "o_proj"]
+    max_new_tokens: 16
+    edge_friendly: true
+
+  smolvlm_2b:
+    group: "edge_vlm"
+    display_name: "SmolVLM-Instruct (2B)"
+    backend: "smolvlm"
+    hf_model_id: "HuggingFaceTB/SmolVLM-Instruct"
+    load_in_4bit: true
+    lora_target_modules: ["q_proj", "k_proj", "v_proj", "o_proj"]
+    max_new_tokens: 16
+    edge_friendly: true
+
+  qwen2_vl_2b:
+    group: "edge_vlm"
+    display_name: "Qwen2-VL-2B-Instruct"
+    backend: "qwen_vl"
+    hf_model_id: "Qwen/Qwen2-VL-2B-Instruct"
+    load_in_4bit: true
+    lora_target_modules: ["q_proj", "k_proj", "v_proj", "o_proj"]
+    max_new_tokens: 16
+    edge_friendly: true
+    reference: "ZeShot-VQA (Karimi & Rahnemoonfar, IGARSS 2025)"
+
+  qwen2_5_vl_3b:
+    group: "edge_vlm"
+    display_name: "Qwen2.5-VL-3B-Instruct"
+    backend: "qwen_vl"
+    hf_model_id: "Qwen/Qwen2.5-VL-3B-Instruct"
+    load_in_4bit: true
+    lora_target_modules: ["q_proj", "k_proj", "v_proj", "o_proj"]
+    max_new_tokens: 16
+    edge_friendly: true
+
+  # --- Tier 5: Heavy Reference (optional upper bound on T4 4-bit) ---
+  qwen2_5_vl_7b:
+    group: "heavy_ref"
+    display_name: "Qwen2.5-VL-7B-Instruct (4-bit ref)"
+    backend: "qwen_vl"
+    hf_model_id: "Qwen/Qwen2.5-VL-7B-Instruct"
+    load_in_4bit: true
+    lora_target_modules: ["q_proj", "k_proj", "v_proj", "o_proj"]
+    max_new_tokens: 16
+    edge_friendly: false
+
+  # --- Plug-in slot for YOUR proposed method ---
+  proposed_edge_vqa:
+    group: "proposed"
+    display_name: "Proposed: Evidence-Guided Dual-Path Edge VQA (Template)"
+    backend: "proposed_template"
+    vision_backbone: "convnext_tiny.fb_in22k_ft_in1k"
+    text_backbone: "sentence-transformers/all-MiniLM-L6-v2"
+    img_size: 224
+    hidden_dim: 384
+    dropout: 0.2
+    consistency_weight: 0.2
+    count_loss: "huber"
+    edge_friendly: true
+    reference: "Edit src/floodvqa/models/proposed_template.py to plug in your method"

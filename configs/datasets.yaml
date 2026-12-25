@@ -1,0 +1,60 @@
+# Canonical Dataset Registry
+# Switch DATASET_NAME in Colab Cell 1 or CLI --dataset <key>
+
+datasets:
+  floodnet_hf:
+    display_name: "FloodNet-VQA (HF WebDataset, 224x224)"
+    adapter: "floodnet_ljx620"
+    hf_repo: "ljx620/FloodNet-VQA"
+    resolution_note: "224x224 resized images (334 MB, 9,537 QA pairs, full train/val/test GT). Great for fast T4 prototyping; also benchmark final paper results on floodnet_v2_local (full-res)."
+    default_splits: ["train", "val", "test"]
+    has_val_split: true
+    shared_cross_dataset_supported: true
+    counting_max_range: 50
+    citation_key: "Rahnemoonfar2021_Sarkar2023"
+
+  floodnet_ciccone_hf:
+    display_name: "FloodNet-VQA (HF Parquet, gated:auto)"
+    adapter: "floodnet_ciccone"
+    hf_repo: "FrancescoCiccone/FloodNet_VQA"
+    resolution_note: "7,355 QA pairs (4,511 train / 1,415 val / 1,429 test). Requires HF_TOKEN after accepting dataset gate."
+    default_splits: ["train", "val", "test"]
+    has_val_split: true
+    shared_cross_dataset_supported: true
+    counting_max_range: 50
+    citation_key: "Rahnemoonfar2021"
+
+  floodnet_v2_local:
+    display_name: "FloodNet-VQA V2.0 (Official Full-Res)"
+    adapter: "floodnet_local"
+    official_url: "https://www.dropbox.com/scl/fo/mt6urdhr9cwhw2veym8xh/APTx5F-teYyLfiC7Wi85ijg?rlkey=4xtuyof17iu5ct00nzu658cur&st=ge38f23z&dl=0"
+    resolution_note: "Full-resolution (~3000x4000) UAV images from BinaLab/FloodNet-VQA. Download manually or provide local_dir."
+    default_splits: ["train", "val", "test"]
+    has_val_split: true
+    shared_cross_dataset_supported: true
+    counting_max_range: 50
+    citation_key: "Sarkar2023_SAMVQA"
+
+  floodnet_track2_local:
+    display_name: "FloodNet EarthVision 2021 Track 2 (Local/takara-ai)"
+    adapter: "floodnet_local"
+    hf_repo: "takara-ai/FloodNet_2021-Track_2_Dataset_HF"
+    resolution_note: "WARNING: takara-ai/Track-2 public valid/test annotations typically omit Ground_Truth answers. Adapter auto-detects and warns."
+    default_splits: ["train", "val", "test"]
+    has_val_split: true
+    shared_cross_dataset_supported: true
+    counting_max_range: 50
+    citation_key: "Rahnemoonfar2021"
+
+  aifloodsense:
+    display_name: "AIFloodSense-VQA (Global, 294 filtered images)"
+    adapter: "aifloodsense"
+    gdrive_file_id: "1dYl8aeSi_HbRFDbELEM8FWyg6zOdqLRp"
+    kaggle_slug: "cpanag/aifloodsense"
+    official_url: "https://sites.google.com/site/costaspanagiotakis/research/aifloodsense"
+    resolution_note: "Global aerial imagery (230 flood events, 64 countries, 2022-2024). VQA subset: 251 train / 43 test (counts filtered <= 80). Recommend 5-fold CV alongside official split!"
+    default_splits: ["train", "test"]
+    has_val_split: false
+    shared_cross_dataset_supported: true
+    counting_max_range: 80
+    citation_key: "Simantiris2026_AIFloodSense"

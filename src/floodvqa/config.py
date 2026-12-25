@@ -1,0 +1,107 @@
+"""Experiment configuration dataclasses and YAML preset loader."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import yaml
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+CONFIG_DIR = REPO_ROOT / "configs"
+
+
+def load_yaml(path: str | Path) -> Dict[str, Any]:
+    with Path(path).open("r", encoding="utf-8") as f:
+        return yaml.safe_load(f) or {}
+
+
+def get_dataset_presets() -> Dict[str, Dict[str, Any]]:
+    return load_yaml(CONFIG_DIR / "datasets.yaml").get("datasets", {})
+
+
+def get_model_presets() -> Dict[str, Dict[str, Any]]:
+    return load_yaml(CONFIG_DIR / "models.yaml").get("models", {})
+
+
+@dataclass
+class ExperimentConfig:
+    """Single switchboard configuration matching Colab Cell 1."""
+
+    # Core switches
+    dataset_name: str = "floodnet_hf"
+    model_name: str = "convnext_tiny_distilbert_mul"
+    run_mode: str = "train_and_eval"  # "zero_shot" | "train_and_eval" | "eval_only"
+    exp_name: Optional[str] = None
+
+    # Cross-dataset evaluation (optional)
+    eval_dataset_name: Optional[str] = None  # e.g., train on floodnet_hf, test on aifloodsense
+    shared_subset_only: bool = False  # automatically forced True when dataset_name != eval_dataset_name
+
+    # Reproducibility & splits
+    seed: int = 42
+    seeds: Optional[List[int]] = None  # optional multi-seed loop in runner (mean ± std!)
+    deterministic: bool = False
+    use_cv: bool = False
+    n_folds: int = 5
+    val_ratio_if_missing: float = 0.15  # used only for early stopping on AIFloodSense official split
+    max_train_samples: Optional[int] = None
+    max_eval_samples: Optional[int] = None
+
+    # Training hyperparameters (safe defaults for Colab T4 16GB)
+    epochs: int = 5
+    batch_size: int = 16
+    eval_batch_size: int = 8
+    grad_accum_steps: int = 1
+    lr: float = 2e-4
+    weight_decay: float = 0.01
+    warmup_ratio: float = 0.05
+    max_grad_norm: float = 1.0
+    num_workers: int = 2
+    use_amp: bool = True
+
+    # VLM / LoRA / Quantization switches
+    use_lora: bool = True
+    lora_r: int = 16
+    lora_alpha: int = 32
+    lora_dropout: float = 0.05
+    load_in_4bit: Optional[bool] = None  # None -> use preset default
+
+    # Paths
+    data_root: str = "./data"
+    output_root: str = "./outputs"
+    local_dataset_dir: Optional[str] = None
+    eval_local_dataset_dir: Optional[str] = None
+    aifloodsense_column_overrides: Dict[str, str] = field(default_factory=dict)
+
+    # Evaluation / profiling / stats
+    reference_run_dir: Optional[str] = None  # optional baseline run dir for paired significance tests
+    bootstrap_iters: int = 1000
+    profile_warmup: int = 5
+    profile_iters: int = 30
+    save_predictions: bool = True
+    save_plots: bool = True
+    save_checkpoint: bool = False
+    checkpoint_path: Optional[str] = None  # optional path to load weights for eval_only / cross-dataset transfer
+    save_env_freeze: bool = True
+    device: str = "auto"
+
+    # Extra overrides passed directly to model constructor
+    model_overrides: Dict[str, Any] = field(default_factory=dict)
+
+    def resolved_exp_name(self) -> str:
+        if self.exp_name:
+            return self.exp_name
+        ds_tag = self.dataset_name
+        if self.eval_dataset_name and self.eval_dataset_name != self.dataset_name:
+            ds_tag = f"{self.dataset_name}_to_{self.eval_dataset_name}"
+        elif self.shared_subset_only:
+            ds_tag = f"{ds_tag}_shared"
+        if self.use_cv:
+            ds_tag = f"{ds_tag}_{self.n_folds}fold"
+        return f"{ds_tag}__{self.model_name}__{self.run_mode}__s{self.seed}"
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
