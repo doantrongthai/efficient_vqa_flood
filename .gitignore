@@ -1,8 +1,8 @@
-# Data & artifacts
-data/
-outputs/
-checkpoints/
-wandb/
+# Data & artifacts (root-anchored so src/floodvqa/data/ is NOT ignored!)
+/data/
+/outputs/
+/checkpoints/
+/wandb/
 *.zip
 *.tar
 *.tar.gz
