@@ -335,6 +335,117 @@ def test_end_to_end_runner_tables_and_plots(tmp_path: Path):
     assert (tmp_path / "outputs_cv" / cfg_cv.resolved_exp_name() / "cv_summary.json").exists()
 
 
+def test_ultra_light_bilstm_end_to_end_and_kd(tmp_path: Path):
+    # Create tiny local AIFloodSense-format dataset
+    aifs_dir = tmp_path / "aifs_ul"
+    img_dir = aifs_dir / "images"
+    rows = []
+    for i in range(12):
+        _make_dummy_image(img_dir / f"u_{i}.jpg", size=(224, 224))
+        rows.append(
+            {
+                "image": f"u_{i}.jpg",
+                "buildings": 4 + (i % 5),
+                "flooded_buildings": i % 3,
+                "environment": "rural" if i % 2 == 0 else "urban/peri-urban",
+                "sky": "yes" if i % 3 == 0 else "no",
+                "flooded": "yes" if i % 3 != 0 else "no",
+                "split": "train" if i < 8 else "test",
+            }
+        )
+    pd.DataFrame(rows).to_csv(aifs_dir / "meta.csv", index=False)
+
+    # 1. TinyCNN + BiLSTM (100% scratch, save checkpoint!)
+    cfg1 = ExperimentConfig(
+        dataset_name="aifloodsense",
+        model_name="tiny_cnn_bilstm_scratch",
+        run_mode="train_and_eval",
+        local_dataset_dir=str(aifs_dir),
+        output_root=str(tmp_path / "out_ul"),
+        data_root=str(tmp_path / "data_ul"),
+        epochs=2,
+        batch_size=8,
+        eval_batch_size=8,
+        bootstrap_iters=50,
+        profile_warmup=1,
+        profile_iters=2,
+        save_checkpoint=True,
+        save_plots=False,
+        save_env_freeze=False,
+        device="cpu",
+    )
+    s1 = run_experiment(cfg1)
+    assert s1["efficiency"]["params_total_m"] < 5.0
+    ckpt_dir = s1["train_info"]["checkpoint_dir"]
+    teacher_preds = str(Path(tmp_path / "out_ul" / cfg1.resolved_exp_name() / "predictions.jsonl"))
+
+    # 2. Reload checkpoint via eval_only!
+    cfg1_eval = ExperimentConfig(
+        dataset_name="aifloodsense",
+        model_name="tiny_cnn_bilstm_scratch",
+        run_mode="eval_only",
+        checkpoint_path=ckpt_dir,
+        local_dataset_dir=str(aifs_dir),
+        output_root=str(tmp_path / "out_ul_eval"),
+        data_root=str(tmp_path / "data_ul"),
+        bootstrap_iters=50,
+        profile_warmup=1,
+        profile_iters=2,
+        save_plots=False,
+        save_env_freeze=False,
+        device="cpu",
+    )
+    s1_eval = run_experiment(cfg1_eval)
+    assert s1_eval["metrics"]["overall_accuracy"] == s1["metrics"]["overall_accuracy"]
+
+    # 3. Evidence + Consistency + EMA self-KD (using tiny_cnn locally so CI needs no timm download)
+    cfg_ema = ExperimentConfig(
+        dataset_name="aifloodsense",
+        model_name="mobilenetv3_bilstm_evkd",
+        run_mode="train_and_eval",
+        local_dataset_dir=str(aifs_dir),
+        output_root=str(tmp_path / "out_ul"),
+        data_root=str(tmp_path / "data_ul"),
+        epochs=2,
+        batch_size=8,
+        eval_batch_size=8,
+        bootstrap_iters=50,
+        profile_warmup=1,
+        profile_iters=2,
+        save_plots=False,
+        save_env_freeze=False,
+        device="cpu",
+        model_overrides={"vision_type": "tiny_cnn", "pretrained": False},
+    )
+    s_ema = run_experiment(cfg_ema)
+    assert s_ema["train_info"]["kd_mode"] == "ema_self_kd"
+    assert s_ema["efficiency"]["params_total_m"] < 5.0
+    assert s_ema["metrics"]["consistency"]["rule_flooded_le_total_rate"] == 1.0
+
+    # 4. Evidence + Consistency + External Teacher KD (using teacher predictions.jsonl)
+    cfg_kd = ExperimentConfig(
+        dataset_name="aifloodsense",
+        model_name="mobilenetv3_bilstm_evkd",
+        run_mode="train_and_eval",
+        exp_name="evkd_external_test",
+        local_dataset_dir=str(aifs_dir),
+        output_root=str(tmp_path / "out_ul"),
+        data_root=str(tmp_path / "data_ul"),
+        epochs=2,
+        batch_size=8,
+        eval_batch_size=8,
+        bootstrap_iters=50,
+        profile_warmup=1,
+        profile_iters=2,
+        save_plots=False,
+        save_env_freeze=False,
+        device="cpu",
+        model_overrides={"vision_type": "tiny_cnn", "pretrained": False, "teacher_preds_path": teacher_preds},
+    )
+    s_kd = run_experiment(cfg_kd)
+    assert s_kd["train_info"]["kd_mode"] == "external_teacher"
+
+
 def test_notebook_json_is_valid():
     nb_path = REPO_ROOT / "notebooks" / "Efficient_VQA_Flood_Colab_T4.ipynb"
     assert nb_path.exists()

@@ -15,9 +15,10 @@ Modular, **A\*/Q1-ready Edge VQA benchmark framework** for **FloodNet-VQA** and 
   - `floodnet`: **FloodNet-VQA** — verified **1:1 exact match** with the official [BinaLab/FloodNet-VQA](https://github.com/BinaLab/FloodNet-VQA) Dropbox release (`data.zip`, 68.9 MB): **2,188 images** (`1,364 / 413 / 411`), **9,537 QA pairs** (`train: 5,898`, `val: 1,806`, `test: 1,833`), all **7 question types**, **224×224 RGB** (`Original_Image_Final_Reshape`). *(Pass `LOCAL_DATASET_DIR` if you prefer loading the extracted BinaLab Dropbox folder directly.)*
   - `aifloodsense`: **AIFloodSense-VQA** — auto-downloads from [official Google Drive](https://sites.google.com/site/costaspanagiotakis/research/aifloodsense) (`gdown`) or Kaggle (`cpanag/aifloodsense`) fallback with schema auto-discovery.
 - **Cross-dataset alignment** on the 3 shared semantic tasks: `total_buildings`, `flooded_buildings`, `is_flooded`.
-- **Edge-ready model zoo** (`configs/models.yaml`):
+- **Edge-ready model zoo** (`configs/models.yaml`, all standardized to **224×224** input):
   - Tier 1 Sanity: `majority_class`
-  - Tier 2/3 Lightweight Non-LLM: `convnext_tiny_distilbert_mul`, `resnet50_roberta_mul`, `mobilenetv4_minilm_mul`, `fastvit_minilm_mul`
+  - **Tier 2 Ultra-Light BiLSTM (< 5M params, ONNX/MCU friendly!)**: `tiny_cnn_bilstm_scratch` (100% from scratch), `mobilenetv3_bilstm`, **`mobilenetv3_bilstm_evkd`** (Evidence + Logic Consistency + Confidence + External/EMA KD)
+  - Tier 3 Lightweight Non-LLM: `convnext_tiny_distilbert_mul`, `resnet50_roberta_mul`, `mobilenetv4_minilm_mul`, `fastvit_minilm_mul`
   - Tier 4 Classic & Edge VLMs (T4 4-bit QLoRA/LoRA): `vilt_b32`, `blip2_opt_2_7b`, `smolvlm_500m`, `smolvlm_2b`, `qwen2_vl_2b`, `qwen2_5_vl_3b`
   - Tier 5 Heavy Ref: `qwen2_5_vl_7b`
   - **Plug-in Proposed Method**: `proposed_edge_vqa` (`src/floodvqa/models/proposed_template.py`) — working Evidence-Guided Dual-Path skeleton!

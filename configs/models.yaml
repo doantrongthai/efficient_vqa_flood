@@ -11,6 +11,67 @@ models:
     supports_finetune: false
     edge_friendly: true
 
+  # --- Tier 3: Ultra-Light (<5M params) BiLSTM Edge Models (ONNX/MCU friendly!) ---
+  tiny_cnn_bilstm_scratch:
+    group: "ultra_light"
+    display_name: "TinyCNN + BiLSTM (Scratch, <2M)"
+    backend: "ultra_light"
+    vision_type: "tiny_cnn"
+    pretrained: false
+    use_evidence: false
+    use_consistency: false
+    use_kd: false
+    img_size: 224
+    hidden_dim: 256
+    embed_dim: 96
+    lstm_hidden: 128
+    lstm_layers: 1
+    dropout: 0.2
+    default_scratch_lr: 1.0e-3
+    edge_friendly: true
+    reference: "100% from-scratch lower-bound baseline (<2M params)"
+
+  mobilenetv3_bilstm:
+    group: "ultra_light"
+    display_name: "MobileNetV3-S + BiLSTM (~2M)"
+    backend: "ultra_light"
+    vision_type: "mobilenetv3_small"
+    pretrained: true
+    use_evidence: false
+    use_consistency: false
+    use_kd: false
+    img_size: 224
+    hidden_dim: 256
+    embed_dim: 96
+    lstm_hidden: 128
+    lstm_layers: 1
+    dropout: 0.2
+    edge_friendly: true
+    reference: "Ultra-light pretrained vision + scratch BiLSTM baseline"
+
+  mobilenetv3_bilstm_evkd:
+    group: "proposed"
+    display_name: "Proposed: MobileNetV3-S + BiLSTM + Ev/Cons/KD (~2.2M)"
+    backend: "ultra_light"
+    vision_type: "mobilenetv3_small"
+    pretrained: true
+    use_evidence: true
+    use_consistency: true
+    consistency_weight: 0.25
+    use_kd: true
+    kd_weight: 0.3
+    kd_temp: 2.0
+    ema_decay: 0.995
+    teacher_preds_path: null  # optional path to teacher predictions.jsonl (else EMA self-KD!)
+    img_size: 224
+    hidden_dim: 256
+    embed_dim: 96
+    lstm_hidden: 128
+    lstm_layers: 1
+    dropout: 0.2
+    edge_friendly: true
+    reference: "Proposed ultra-light Evidence + Logic Consistency + KD Edge VQA"
+
   # --- Tier 2/3: Lightweight Non-LLM Fusion Baselines (~30M-120M params) ---
   convnext_tiny_distilbert_mul:
     group: "efficient_fusion"
