@@ -11,12 +11,9 @@ Modular, **A\*/Q1-ready Edge VQA benchmark framework** for **FloodNet-VQA** and 
 ## Key Features
 
 - **One-cell switchboard** (Colab Notebook Cell 1): change `DATASET_NAME`, `MODEL_NAME`, `RUN_MODE` (`zero_shot` / `train_and_eval`), optional `EVAL_DATASET_NAME` (cross-dataset!), or `USE_CV=True` (5-fold CV for AIFloodSense) → **Run All**.
-- **Verified public dataset adapters**:
-  - `floodnet_hf`: [`ljx620/FloodNet-VQA`](https://huggingface.co/datasets/ljx620/FloodNet-VQA) — **public, 334 MB, 9,537 QA pairs** (`train: 5,898`, `val: 1,806`, `test: 1,833`), **full Ground Truth in all 3 splits** *(images are 224×224; use `floodnet_v2_local` for final full-res paper numbers!)*.
-  - `floodnet_ciccone_hf`: `FrancescoCiccone/FloodNet_VQA` (7,355 QA pairs, `gated: auto` — requires `HF_TOKEN`).
-  - `floodnet_v2_local`: Official full-resolution **FloodNet-VQA V2.0** (10,480 QA pairs) from [BinaLab/FloodNet-VQA](https://github.com/BinaLab/FloodNet-VQA).
-  - `floodnet_track2_local`: EarthVision 2021 Track-2 / `takara-ai` parser (auto-detects & warns when `val`/`test` omit `Ground_Truth`).
-  - `aifloodsense`: [AIFloodSense-VQA](https://sites.google.com/site/costaspanagiotakis/research/aifloodsense) (auto-download via Google Drive `gdown` or Kaggle `cpanag/aifloodsense` fallback + intelligent long/wide schema auto-discovery).
+- **2 clean datasets** (`DATASET_NAME`):
+  - `floodnet`: **FloodNet-VQA** — auto-downloads the verified public complete-GT split (`ljx620/FloodNet-VQA`, 334 MB, **9,537 QA pairs**: `train: 5,898`, `val: 1,806`, `test: 1,833`, 224×224 JPEG). Optionally pass `LOCAL_DATASET_DIR` to load official full-res **FloodNet-VQA V2.0** (10,480 QA pairs) from [BinaLab/FloodNet-VQA](https://github.com/BinaLab/FloodNet-VQA) using the same `floodnet` name.
+  - `aifloodsense`: **AIFloodSense-VQA** — auto-downloads from [official Google Drive](https://sites.google.com/site/costaspanagiotakis/research/aifloodsense) (`gdown`) or Kaggle (`cpanag/aifloodsense`) fallback with schema auto-discovery.
 - **Cross-dataset alignment** on the 3 shared semantic tasks: `total_buildings`, `flooded_buildings`, `is_flooded`.
 - **Edge-ready model zoo** (`configs/models.yaml`):
   - Tier 1 Sanity: `majority_class`
@@ -41,23 +38,23 @@ Modular, **A\*/Q1-ready Edge VQA benchmark framework** for **FloodNet-VQA** and 
 ```bash
 pip install -r requirements.txt
 
-# 1. Sanity baseline on FloodNet-VQA (HF, 334 MB)
-python scripts/run_benchmark.py --dataset floodnet_hf --model majority_class --mode zero_shot
+# 1. Sanity baseline on FloodNet-VQA (auto-download, 334 MB)
+python scripts/run_benchmark.py --dataset floodnet --model majority_class --mode zero_shot
 
 # 2. Fast Edge non-LLM baseline (Kane & Khose style)
-python scripts/run_benchmark.py --dataset floodnet_hf --model convnext_tiny_distilbert_mul --epochs 5 --batch-size 32
+python scripts/run_benchmark.py --dataset floodnet --model convnext_tiny_distilbert_mul --epochs 5 --batch-size 32
 
 # 3. Edge VLM zero-shot / LoRA on Colab T4
-python scripts/run_benchmark.py --dataset floodnet_hf --model qwen2_vl_2b --mode zero_shot --max-eval 500
+python scripts/run_benchmark.py --dataset floodnet --model qwen2_vl_2b --mode zero_shot --max-eval 500
 
 # 4. AIFloodSense with 5-fold CV (recommended due to 43-image test set!)
 python scripts/run_benchmark.py --dataset aifloodsense --model convnext_tiny_distilbert_mul --use-cv --n-folds 5
 
 # 5. Cross-dataset evaluation (shared 3 tasks: total_buildings, flooded_buildings, is_flooded)
-python scripts/run_benchmark.py --dataset floodnet_hf --eval-dataset aifloodsense --model proposed_edge_vqa
+python scripts/run_benchmark.py --dataset floodnet --eval-dataset aifloodsense --model proposed_edge_vqa
 
 # 6. Aggregate all runs -> Master LaTeX table + Pareto front plot
-python scripts/aggregate_results.py --outputs-dir ./outputs --dataset-filter floodnet_hf
+python scripts/aggregate_results.py --outputs-dir ./outputs --dataset-filter floodnet
 ```
 
 ---
@@ -73,7 +70,7 @@ python scripts/aggregate_results.py --outputs-dir ./outputs --dataset-filter flo
 
 ## Important Dataset Caveats for Paper Writing
 
-1. **`floodnet_hf` (`ljx620/FloodNet-VQA`)** uses **224×224 resized images** — ideal for fast iteration on Colab T4, but report your final high-res results on **`floodnet_v2_local`** (official BinaLab Dropbox) and explicitly disclose image resolution in the paper.
+1. **`floodnet`** default auto-download uses **224×224 resized images** (334 MB, full GT in all 3 splits) — ideal for lightweight Edge VQA & fast Colab T4 runs; disclose this resolution explicitly in the paper, or pass `--local-dir` pointing to the official full-res BinaLab V2.0 folder.
 2. **AIFloodSense** has **43 test images** in the official VQA split (~2.3% swing per image). Always report **5-fold CV on the 294 images** (or multi-seed + 95% bootstrap CI) alongside the official split.
 3. **Cross-dataset** only compares the 3 overlapping semantic tasks (`total_buildings`, `flooded_buildings`, `is_flooded`).
 
@@ -88,7 +85,7 @@ python scripts/aggregate_results.py --outputs-dir ./outputs --dataset-filter flo
 - [x] **Edge Deployment Profiling**: `batch_size=1` warmup + timed breakdown (`preprocess`, `encode`, `head/decode`), `p50/p95/p99` latency, throughput, Peak VRAM/RSS, best-effort FLOPs (`FlopCounterMode`), and GPU energy (`mJ/query` via `pynvml`).
 - [x] **Trustworthiness & Consistency**: Cross-question logic consistency rate (`flooded_buildings <= total_buildings`, `is_flooded=no => flooded_buildings=0`), 15-bin `ECE`, `Brier`, and `AURC` (risk–coverage).
 - [x] **Publication Artifacts**: Auto-exported LaTeX `booktabs` tables (`table_per_category.tex`, `master_comparison.tex` with `\textbf{}` best highlighting) + 300 DPI PNG/PDF figures (including training curve & Pareto front).
-- [ ] **Manual Verification Needed Before Paper Submission**: Run final **full-res** numbers on `floodnet_v2_local` (disclosing `floodnet_hf` is 224×224), and re-time Edge latency on the exact target hardware (e.g., Jetson Orin / T4 / laptop CPU) with `batch_size=1`.
+- [ ] **Manual Verification Needed Before Paper Submission**: Run final **full-res** numbers on official BinaLab FloodNet-VQA V2.0 via `--local-dir` (or explicitly disclose `224×224` resolution for Edge benchmarking), and re-time Edge latency on the exact target hardware (e.g., Jetson Orin / T4 / laptop CPU) with `batch_size=1`.
 
 ---
 

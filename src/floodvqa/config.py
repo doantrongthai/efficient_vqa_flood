@@ -31,7 +31,7 @@ class ExperimentConfig:
     """Single switchboard configuration matching Colab Cell 1."""
 
     # Core switches
-    dataset_name: str = "floodnet_hf"
+    dataset_name: str = "floodnet"
     model_name: str = "convnext_tiny_distilbert_mul"
     run_mode: str = "train_and_eval"  # "zero_shot" | "train_and_eval" | "eval_only"
     exp_name: Optional[str] = None

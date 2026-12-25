@@ -92,8 +92,7 @@ def _build_synthetic_samples(tmp_path: Path) -> list[VQASample]:
 def test_presets_and_registry():
     ds = get_dataset_presets()
     ms = get_model_presets()
-    assert "floodnet_hf" in ds
-    assert "aifloodsense" in ds
+    assert list(ds.keys()) == ["floodnet", "aifloodsense"]
     assert "majority_class" in ms
     assert "convnext_tiny_distilbert_mul" in ms
     assert "qwen2_vl_2b" in ms

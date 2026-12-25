@@ -84,8 +84,8 @@ def _run_single_split(
     eval_split = test_samples if test_samples else val_samples
     if not eval_split:
         raise RuntimeError(
-            "Evaluation split is empty! Check dataset annotations (e.g., EarthVision Track-2 / takara-ai "
-            "omits Ground_Truth on valid/test). Use DATASET_NAME='floodnet_hf' or official FloodNet-VQA V2.0."
+            "Evaluation split is empty! Check dataset annotations. "
+            "Use DATASET_NAME='floodnet' (auto-download) or official FloodNet-VQA V2.0 via LOCAL_DATASET_DIR."
         )
 
     preds = model.predict(eval_split)
