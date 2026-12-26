@@ -8,7 +8,7 @@ from typing import Any, Dict, List
 
 import numpy as np
 
-from floodvqa.config import ExperimentConfig
+from floodvqa.config import ExperimentConfig, resolve_config_recipe
 from floodvqa.data import build_integrity_report, load_dataset_bundle, make_kfold_bundles
 from floodvqa.eval import (
     aggregate_seed_summaries,
@@ -126,6 +126,7 @@ def _run_single_split(
         "eval_split": eval_split_name,
         "model_name": cfg.model_name,
         "run_mode": cfg.run_mode,
+        "recipe_source": cfg.recipe_source,
         "seed": cfg.seed,
         "config": cfg.to_dict(),
         "dataset_meta": dataset_meta,
@@ -146,6 +147,13 @@ def _run_single_split(
 
 def run_experiment(cfg: ExperimentConfig) -> Dict[str, Any]:
     """Execute full end-to-end benchmark: download -> validate -> train/eval -> profile -> stats -> tables -> plots."""
+    cfg = resolve_config_recipe(cfg)
+    print(
+        f"[Recipe] {cfg.model_name} on {cfg.dataset_name} -> "
+        f"epochs={cfg.epochs}, batch_size={cfg.batch_size}, eval_batch_size={cfg.eval_batch_size}, "
+        f"grad_accum={cfg.grad_accum_steps}, lr={cfg.lr} | {cfg.recipe_source}",
+        flush=True,
+    )
     # Optional multi-seed loop (mean ± std across seeds!)
     if cfg.seeds and len(cfg.seeds) > 1:
         seed_summaries: List[Dict[str, Any]] = []

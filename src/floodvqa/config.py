@@ -26,6 +26,24 @@ def get_model_presets() -> Dict[str, Dict[str, Any]]:
     return load_yaml(CONFIG_DIR / "models.yaml").get("models", {})
 
 
+def get_recommended_recipe(model_name: str, dataset_name: str) -> Dict[str, Any]:
+    """Return recommended training recipe for (model_name, dataset_name) from configs/models.yaml."""
+    presets = get_model_presets()
+    preset = presets.get(model_name, {})
+    base = dict(preset.get("recommended_recipe") or {})
+    by_ds = base.pop("by_dataset", None) or {}
+    if dataset_name in by_ds and isinstance(by_ds[dataset_name], dict):
+        base.update(by_ds[dataset_name])
+    return {
+        "epochs": int(base.get("epochs", 5)),
+        "batch_size": int(base.get("batch_size", 16)),
+        "eval_batch_size": int(base.get("eval_batch_size", 8)),
+        "grad_accum_steps": int(base.get("grad_accum_steps", 1)),
+        "lr": float(base.get("lr", 2e-4)),
+        "source": str(base.get("source", "default fallback")),
+    }
+
+
 @dataclass
 class ExperimentConfig:
     """Single switchboard configuration matching Colab Cell 1."""
@@ -50,17 +68,18 @@ class ExperimentConfig:
     max_train_samples: Optional[int] = None
     max_eval_samples: Optional[int] = None
 
-    # Training hyperparameters (safe defaults for Colab T4 16GB)
-    epochs: int = 5
-    batch_size: int = 16
-    eval_batch_size: int = 8
-    grad_accum_steps: int = 1
-    lr: float = 2e-4
+    # Training hyperparameters: None -> auto-resolved from model's `recommended_recipe` in configs/models.yaml!
+    epochs: Optional[int] = None
+    batch_size: Optional[int] = None
+    eval_batch_size: Optional[int] = None
+    grad_accum_steps: Optional[int] = None
+    lr: Optional[float] = None
     weight_decay: float = 0.01
     warmup_ratio: float = 0.05
     max_grad_norm: float = 1.0
     num_workers: int = 2
     use_amp: bool = True
+    recipe_source: Optional[str] = None
 
     # VLM / LoRA / Quantization switches
     use_lora: bool = True
@@ -105,3 +124,19 @@ class ExperimentConfig:
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
+
+
+def resolve_config_recipe(cfg: ExperimentConfig) -> ExperimentConfig:
+    """Fill any None training hyperparameter from configs/models.yaml recommended_recipe."""
+    rec = get_recommended_recipe(cfg.model_name, cfg.dataset_name)
+    overridden = []
+    for key in ("epochs", "batch_size", "eval_batch_size", "grad_accum_steps", "lr"):
+        if getattr(cfg, key) is None:
+            setattr(cfg, key, rec[key])
+        else:
+            overridden.append(f"{key}={getattr(cfg, key)}")
+    if overridden:
+        cfg.recipe_source = f"{rec['source']} | manual overrides: {', '.join(overridden)}"
+    else:
+        cfg.recipe_source = rec["source"]
+    return cfg

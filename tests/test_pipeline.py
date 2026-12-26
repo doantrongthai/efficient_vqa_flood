@@ -870,6 +870,43 @@ def test_audit_fixes_regression(tmp_path: Path):
     assert (agg_out / "multiseed_master.csv").exists()
 
 
+def test_recommended_recipe_auto_resolution():
+    """Verify every model preset defines a recommended_recipe and resolves per (model, dataset)."""
+    from floodvqa.config import get_recommended_recipe, resolve_config_recipe
+
+    ms = get_model_presets()
+    for name, preset in ms.items():
+        assert "recommended_recipe" in preset, f"Missing recommended_recipe on {name}"
+
+    r_kane = get_recommended_recipe("kane2022_cnx_mul", "floodnet")
+    assert (r_kane["epochs"], r_kane["batch_size"], r_kane["lr"]) == (100, 128, 3e-4)
+
+    r_mfb = get_recommended_recipe("mfb_coatt_official", "floodnet")
+    assert (r_mfb["epochs"], r_mfb["batch_size"], r_mfb["lr"]) == (40, 64, 1e-4)
+
+    r_mv3 = get_recommended_recipe("mobilenetv3_bilstm", "floodnet")
+    r_evkd = get_recommended_recipe("mobilenetv3_bilstm_evkd", "floodnet")
+    assert (r_mv3["epochs"], r_mv3["batch_size"], r_mv3["lr"]) == (r_evkd["epochs"], r_evkd["batch_size"], r_evkd["lr"]) == (40, 32, 3e-4)
+
+    r_vilt_fn = get_recommended_recipe("vilt_b32", "floodnet")
+    r_vilt_ai = get_recommended_recipe("vilt_b32", "aifloodsense")
+    assert (r_vilt_fn["epochs"], r_vilt_fn["lr"]) == (5, 5e-5)
+    assert (r_vilt_ai["epochs"], r_vilt_ai["lr"]) == (60, 2e-5)
+
+    r_blip_fn = get_recommended_recipe("blip2_opt_2_7b", "floodnet")
+    r_blip_ai = get_recommended_recipe("blip2_opt_2_7b", "aifloodsense")
+    assert (r_blip_fn["epochs"], r_blip_fn["grad_accum_steps"]) == (3, 8)
+    assert (r_blip_ai["epochs"], r_blip_ai["lr"]) == (15, 1e-4)
+
+    # Auto-resolve fills None values and respects explicit manual overrides
+    cfg = ExperimentConfig(dataset_name="floodnet", model_name="kane2022_cnx_mul", epochs=25)
+    cfg = resolve_config_recipe(cfg)
+    assert cfg.epochs == 25  # explicit override wins
+    assert cfg.batch_size == 128
+    assert cfg.lr == 3e-4
+    assert "manual overrides: epochs=25" in (cfg.recipe_source or "")
+
+
 def test_notebook_json_is_valid():
     nb_path = REPO_ROOT / "notebooks" / "Efficient_VQA_Flood_Colab_T4.ipynb"
     assert nb_path.exists()

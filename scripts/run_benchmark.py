@@ -22,10 +22,11 @@ def main():
     ap.add_argument("--shared-only", action="store_true")
     ap.add_argument("--use-cv", action="store_true")
     ap.add_argument("--n-folds", type=int, default=5)
-    ap.add_argument("--epochs", type=int, default=5)
-    ap.add_argument("--batch-size", type=int, default=16)
-    ap.add_argument("--eval-batch-size", type=int, default=8)
-    ap.add_argument("--lr", type=float, default=2e-4)
+    ap.add_argument("--epochs", type=int, default=None, help="Override recommended epochs from configs/models.yaml")
+    ap.add_argument("--batch-size", type=int, default=None, help="Override recommended batch_size")
+    ap.add_argument("--eval-batch-size", type=int, default=None, help="Override recommended eval_batch_size")
+    ap.add_argument("--grad-accum", type=int, default=None, help="Override recommended grad_accum_steps")
+    ap.add_argument("--lr", type=float, default=None, help="Override recommended learning rate")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--seeds", type=int, nargs="+", default=None, help="Optional multi-seed list, e.g. --seeds 42 43 44")
     ap.add_argument("--deterministic", action="store_true")
@@ -54,6 +55,7 @@ def main():
         epochs=args.epochs,
         batch_size=args.batch_size,
         eval_batch_size=args.eval_batch_size,
+        grad_accum_steps=args.grad_accum,
         lr=args.lr,
         seed=args.seed,
         seeds=args.seeds,

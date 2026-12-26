@@ -1,6 +1,8 @@
 # Canonical Model Preset Registry
 # Switch MODEL_NAME in Colab Cell 1 or CLI --model <key>
-# Groups: sanity | efficient_fusion | edge_vlm | heavy_ref | proposed
+# Every preset includes `recommended_recipe` so setting EPOCHS/BATCH_SIZE/LR=None
+# automatically picks the official/converged recipe for that model family & dataset!
+# Groups: sanity | official_baseline | ultra_light | efficient_fusion | edge_vlm | heavy_ref | proposed
 
 models:
   # --- Tier 1: Sanity Baselines (zero-GPU) ---
@@ -10,8 +12,15 @@ models:
     backend: "majority"
     supports_finetune: false
     edge_friendly: true
+    recommended_recipe:
+      epochs: 1
+      batch_size: 64
+      eval_batch_size: 64
+      grad_accum_steps: 1
+      lr: 0.0
+      source: "Closed-form majority / mean baseline (no gradient training)"
 
-  # --- Tier 3: Ultra-Light (<5M params) BiLSTM Edge Models (ONNX/MCU friendly!) ---
+  # --- Tier 2: Ultra-Light (<5M params) BiLSTM Edge Models (ONNX/MCU friendly!) ---
   tiny_cnn_bilstm_scratch:
     group: "ultra_light"
     display_name: "TinyCNN + BiLSTM (Scratch, <2M)"
@@ -30,6 +39,13 @@ models:
     default_scratch_lr: 1.0e-3
     edge_friendly: true
     reference: "100% from-scratch lower-bound baseline (<2M params)"
+    recommended_recipe:
+      epochs: 40
+      batch_size: 32
+      eval_batch_size: 64
+      grad_accum_steps: 1
+      lr: 1.0e-3
+      source: "Ultra-light ablation budget (40 ep, bs=32; lr=1e-3 for scratch CNN+BiLSTM)"
 
   mobilenetv3_bilstm:
     group: "ultra_light"
@@ -48,6 +64,13 @@ models:
     dropout: 0.2
     edge_friendly: true
     reference: "Ultra-light pretrained vision + scratch BiLSTM baseline"
+    recommended_recipe:
+      epochs: 40
+      batch_size: 32
+      eval_batch_size: 64
+      grad_accum_steps: 1
+      lr: 3.0e-4
+      source: "Ultra-light ablation budget (40 ep, bs=32, AdamW lr=3e-4)"
 
   mobilenetv3_bilstm_evkd:
     group: "proposed"
@@ -57,12 +80,13 @@ models:
     pretrained: true
     use_evidence: true
     use_consistency: true
+    use_count_clamp: true
     consistency_weight: 0.25
     use_kd: true
     kd_weight: 0.3
     kd_temp: 2.0
     ema_decay: 0.995
-    teacher_preds_path: null  # optional path to teacher predictions.jsonl (else EMA self-KD!)
+    teacher_preds_path: null  # optional path to TRAIN-split teacher predictions.jsonl (else EMA self-KD!)
     img_size: 224
     hidden_dim: 256
     embed_dim: 96
@@ -71,6 +95,13 @@ models:
     dropout: 0.2
     edge_friendly: true
     reference: "Proposed ultra-light Evidence + Logic Consistency + KD Edge VQA"
+    recommended_recipe:
+      epochs: 40
+      batch_size: 32
+      eval_batch_size: 64
+      grad_accum_steps: 1
+      lr: 3.0e-4
+      source: "Ultra-light ablation budget (40 ep, bs=32, AdamW lr=3e-4; matched with mobilenetv3_bilstm)"
 
   # --- Official Vendored Published Baselines (adapted verbatim from official repos!) ---
   # See src/floodvqa/third_party/THIRD_PARTY_NOTICES.md for pinned commits & licenses.
@@ -84,6 +115,13 @@ models:
     img_size: 224
     edge_friendly: false
     reference: "sahilkhose/floodnet_vqa@baff897cb12a (Floodnet_simple_combination.ipynb Cell 20)"
+    recommended_recipe:
+      epochs: 100
+      batch_size: 128
+      eval_batch_size: 64
+      grad_accum_steps: 1
+      lr: 3.0e-4
+      source: "Kane & Khose 2022 (arXiv:2205.15025): Adam, lr=3e-4, bs=128, ep=100"
 
   kane2022_r50_mul:
     group: "official_baseline"
@@ -95,6 +133,13 @@ models:
     img_size: 224
     edge_friendly: false
     reference: "sahilkhose/floodnet_vqa@baff897cb12a (Floodnet_simple_combination.ipynb Cell 20)"
+    recommended_recipe:
+      epochs: 100
+      batch_size: 128
+      eval_batch_size: 64
+      grad_accum_steps: 1
+      lr: 3.0e-4
+      source: "Kane & Khose 2022 (arXiv:2205.15025): Adam, lr=3e-4, bs=128, ep=100"
 
   kane2022_cnx_cat:
     group: "official_baseline"
@@ -106,6 +151,13 @@ models:
     img_size: 224
     edge_friendly: false
     reference: "sahilkhose/floodnet_vqa@baff897cb12a (Floodnet_simple_combination.ipynb Cell 19)"
+    recommended_recipe:
+      epochs: 100
+      batch_size: 128
+      eval_batch_size: 64
+      grad_accum_steps: 1
+      lr: 3.0e-4
+      source: "Kane & Khose 2022 (arXiv:2205.15025): Adam, lr=3e-4, bs=128, ep=100"
 
   kane2022_cnx_attn:
     group: "official_baseline"
@@ -120,6 +172,13 @@ models:
     num_blocks: 1
     edge_friendly: false
     reference: "sahilkhose/floodnet_vqa@baff897cb12a (Floodnet_simple_combination.ipynb Cell 25)"
+    recommended_recipe:
+      epochs: 100
+      batch_size: 128
+      eval_batch_size: 64
+      grad_accum_steps: 1
+      lr: 3.0e-4
+      source: "Kane & Khose 2022 (arXiv:2205.15025): Adam, lr=3e-4, bs=128, ep=100"
 
   mfb_coatt_official:
     group: "official_baseline"
@@ -139,6 +198,13 @@ models:
     q_glimpses: 2
     edge_friendly: false
     reference: "MILVLG/openvqa@f8f9966f202d (MFB+CoAtt; ResNet50 7x7 grid + scratch emb)"
+    recommended_recipe:
+      epochs: 40
+      batch_size: 64
+      eval_batch_size: 64
+      grad_accum_steps: 1
+      lr: 1.0e-4
+      source: "MILVLG/openvqa MFB defaults (bs=64, lr=1e-4) extended to 40 ep for smaller flood datasets"
 
   mfh_coatt_official:
     group: "official_baseline"
@@ -158,8 +224,15 @@ models:
     q_glimpses: 2
     edge_friendly: false
     reference: "MILVLG/openvqa@f8f9966f202d (MFH+CoAtt; ResNet50 7x7 grid + scratch emb)"
+    recommended_recipe:
+      epochs: 40
+      batch_size: 64
+      eval_batch_size: 64
+      grad_accum_steps: 1
+      lr: 1.0e-4
+      source: "MILVLG/openvqa MFH defaults (bs=64, lr=1e-4) extended to 40 ep for smaller flood datasets"
 
-  # --- Tier 2/3: Lightweight Non-LLM Fusion Baselines (~30M-120M params) ---
+  # --- Tier 3: Lightweight Non-LLM Fusion Baselines (~30M-120M params) ---
   convnext_tiny_distilbert_mul:
     group: "efficient_fusion"
     display_name: "ConvNeXt-Tiny + DistilBERT (Mul)"
@@ -175,6 +248,13 @@ models:
     freeze_text: false
     edge_friendly: true
     reference: "Adapted lightweight variant of Kane & Khose (2022)"
+    recommended_recipe:
+      epochs: 20
+      batch_size: 32
+      eval_batch_size: 64
+      grad_accum_steps: 1
+      lr: 1.0e-4
+      source: "End-to-end lightweight backbone fine-tuning (20 ep, bs=32, AdamW lr=1e-4)"
 
   resnet50_roberta_mul:
     group: "efficient_fusion"
@@ -191,6 +271,13 @@ models:
     freeze_text: false
     edge_friendly: true
     reference: "Kane & Khose (2022) efficient baseline"
+    recommended_recipe:
+      epochs: 20
+      batch_size: 32
+      eval_batch_size: 64
+      grad_accum_steps: 1
+      lr: 1.0e-4
+      source: "End-to-end lightweight backbone fine-tuning (20 ep, bs=32, AdamW lr=1e-4)"
 
   mobilenetv4_minilm_mul:
     group: "efficient_fusion"
@@ -207,6 +294,13 @@ models:
     freeze_text: false
     edge_friendly: true
     reference: "Ultra-light edge non-LLM baseline"
+    recommended_recipe:
+      epochs: 20
+      batch_size: 32
+      eval_batch_size: 64
+      grad_accum_steps: 1
+      lr: 2.0e-4
+      source: "End-to-end compact MobileNetV4+MiniLM fine-tuning (20 ep, bs=32, AdamW lr=2e-4)"
 
   fastvit_minilm_mul:
     group: "efficient_fusion"
@@ -222,16 +316,38 @@ models:
     freeze_vision: false
     freeze_text: false
     edge_friendly: true
+    recommended_recipe:
+      epochs: 20
+      batch_size: 32
+      eval_batch_size: 64
+      grad_accum_steps: 1
+      lr: 2.0e-4
+      source: "End-to-end compact FastViT+MiniLM fine-tuning (20 ep, bs=32, AdamW lr=2e-4)"
 
-  # --- Tier 2/4: Classic VLM & Edge VLM Baselines (T4 16GB compatible) ---
+  # --- Tier 4: Classic VLM & Edge VLM Baselines (T4 16GB compatible) ---
   vilt_b32:
     group: "edge_vlm"
     display_name: "ViLT-B/32 (VQA)"
     backend: "vilt"
     hf_model_id: "dandelin/vilt-b32-finetuned-vqa"
+    adapt_head_to_vocab: true
     img_size: 224
     edge_friendly: true
     reference: "FloodNet (Kane & Khose 2022) & AIFloodSense (Simantiris et al. 2026)"
+    recommended_recipe:
+      epochs: 5
+      batch_size: 8
+      eval_batch_size: 16
+      grad_accum_steps: 1
+      lr: 5.0e-5
+      source: "Kane & Khose 2022 (arXiv:2205.15025): AdamW, lr=5e-5, ep=5 (bs=8 on T4)"
+      by_dataset:
+        aifloodsense:
+          epochs: 60
+          batch_size: 16
+          eval_batch_size: 16
+          lr: 2.0e-5
+          source: "AIFloodSense 2026 (arXiv:2512.17432): lr=2e-5, ep=60 (bs clamped to 16 for T4)"
 
   blip2_opt_2_7b:
     group: "edge_vlm"
@@ -244,6 +360,21 @@ models:
     max_new_tokens: 16
     edge_friendly: false
     reference: "AIFloodSense (Simantiris et al. 2026)"
+    recommended_recipe:
+      epochs: 3
+      batch_size: 1
+      eval_batch_size: 1
+      grad_accum_steps: 8
+      lr: 1.0e-4
+      source: "T4 4-bit QLoRA recipe (micro-bs=1, grad_accum=8 -> eff_bs=8, lr=1e-4, 3 ep on 5,898 QA)"
+      by_dataset:
+        aifloodsense:
+          epochs: 15
+          batch_size: 1
+          eval_batch_size: 1
+          grad_accum_steps: 8
+          lr: 1.0e-4
+          source: "AIFloodSense 2026 (arXiv:2512.17432): LoRA, lr=1e-4, ep=15 (eff_bs=8 on T4)"
 
   smolvlm_500m:
     group: "edge_vlm"
@@ -255,6 +386,21 @@ models:
     lora_target_modules: ["q_proj", "k_proj", "v_proj", "o_proj"]
     max_new_tokens: 16
     edge_friendly: true
+    recommended_recipe:
+      epochs: 3
+      batch_size: 1
+      eval_batch_size: 1
+      grad_accum_steps: 8
+      lr: 1.0e-4
+      source: "T4 LoRA recipe (micro-bs=1, grad_accum=8 -> eff_bs=8, lr=1e-4, 3 ep)"
+      by_dataset:
+        aifloodsense:
+          epochs: 15
+          batch_size: 1
+          eval_batch_size: 1
+          grad_accum_steps: 8
+          lr: 1.0e-4
+          source: "T4 LoRA small-dataset recipe (eff_bs=8, lr=1e-4, 15 ep)"
 
   smolvlm_2b:
     group: "edge_vlm"
@@ -266,6 +412,21 @@ models:
     lora_target_modules: ["q_proj", "k_proj", "v_proj", "o_proj"]
     max_new_tokens: 16
     edge_friendly: true
+    recommended_recipe:
+      epochs: 3
+      batch_size: 1
+      eval_batch_size: 1
+      grad_accum_steps: 8
+      lr: 1.0e-4
+      source: "T4 4-bit QLoRA recipe (micro-bs=1, grad_accum=8 -> eff_bs=8, lr=1e-4, 3 ep)"
+      by_dataset:
+        aifloodsense:
+          epochs: 15
+          batch_size: 1
+          eval_batch_size: 1
+          grad_accum_steps: 8
+          lr: 1.0e-4
+          source: "T4 4-bit QLoRA small-dataset recipe (eff_bs=8, lr=1e-4, 15 ep)"
 
   qwen2_vl_2b:
     group: "edge_vlm"
@@ -278,6 +439,21 @@ models:
     max_new_tokens: 16
     edge_friendly: true
     reference: "ZeShot-VQA (Karimi & Rahnemoonfar, IGARSS 2025)"
+    recommended_recipe:
+      epochs: 3
+      batch_size: 1
+      eval_batch_size: 1
+      grad_accum_steps: 8
+      lr: 1.0e-4
+      source: "T4 4-bit QLoRA recipe (micro-bs=1, grad_accum=8 -> eff_bs=8, lr=1e-4, 3 ep)"
+      by_dataset:
+        aifloodsense:
+          epochs: 15
+          batch_size: 1
+          eval_batch_size: 1
+          grad_accum_steps: 8
+          lr: 1.0e-4
+          source: "T4 4-bit QLoRA small-dataset recipe (eff_bs=8, lr=1e-4, 15 ep)"
 
   qwen2_5_vl_3b:
     group: "edge_vlm"
@@ -289,6 +465,21 @@ models:
     lora_target_modules: ["q_proj", "k_proj", "v_proj", "o_proj"]
     max_new_tokens: 16
     edge_friendly: true
+    recommended_recipe:
+      epochs: 3
+      batch_size: 1
+      eval_batch_size: 1
+      grad_accum_steps: 8
+      lr: 1.0e-4
+      source: "T4 4-bit QLoRA recipe (micro-bs=1, grad_accum=8 -> eff_bs=8, lr=1e-4, 3 ep)"
+      by_dataset:
+        aifloodsense:
+          epochs: 15
+          batch_size: 1
+          eval_batch_size: 1
+          grad_accum_steps: 8
+          lr: 1.0e-4
+          source: "T4 4-bit QLoRA small-dataset recipe (eff_bs=8, lr=1e-4, 15 ep)"
 
   # --- Tier 5: Heavy Reference (optional upper bound on T4 4-bit) ---
   qwen2_5_vl_7b:
@@ -301,6 +492,21 @@ models:
     lora_target_modules: ["q_proj", "k_proj", "v_proj", "o_proj"]
     max_new_tokens: 16
     edge_friendly: false
+    recommended_recipe:
+      epochs: 2
+      batch_size: 1
+      eval_batch_size: 1
+      grad_accum_steps: 8
+      lr: 1.0e-4
+      source: "T4 4-bit QLoRA heavy-ref recipe (micro-bs=1, grad_accum=8, lr=1e-4, 2 ep)"
+      by_dataset:
+        aifloodsense:
+          epochs: 10
+          batch_size: 1
+          eval_batch_size: 1
+          grad_accum_steps: 8
+          lr: 1.0e-4
+          source: "T4 4-bit QLoRA heavy-ref small-dataset recipe (eff_bs=8, lr=1e-4, 10 ep)"
 
   # --- Plug-in slot for YOUR proposed method ---
   proposed_edge_vqa:
@@ -313,6 +519,14 @@ models:
     hidden_dim: 384
     dropout: 0.2
     consistency_weight: 0.2
+    use_count_clamp: true
     count_loss: "huber"
     edge_friendly: true
     reference: "Edit src/floodvqa/models/proposed_template.py to plug in your method"
+    recommended_recipe:
+      epochs: 20
+      batch_size: 32
+      eval_batch_size: 64
+      grad_accum_steps: 1
+      lr: 1.0e-4
+      source: "End-to-end proposed dual-path template (20 ep, bs=32, AdamW lr=1e-4)"
