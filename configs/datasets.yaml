@@ -7,6 +7,8 @@ datasets:
     adapter: "floodnet"
     hf_repo: "ljx620/FloodNet-VQA"
     official_url: "https://github.com/BinaLab/FloodNet-VQA"
+    default_use_cv: false
+    default_n_folds: 5
     resolution_note: "Verified 1:1 match with official BinaLab/FloodNet-VQA Dropbox release (data.zip, 68.9 MB): 2,188 images (1,364/413/411), 9,537 QA pairs (5,898/1,806/1,833), 7 question types, 224x224 RGB (Original_Image_Final_Reshape)."
     default_splits: ["train", "val", "test"]
     has_val_split: true
@@ -20,7 +22,9 @@ datasets:
     gdrive_file_id: "1dYl8aeSi_HbRFDbELEM8FWyg6zOdqLRp"
     kaggle_slug: "cpanag/aifloodsense"
     official_url: "https://sites.google.com/site/costaspanagiotakis/research/aifloodsense"
-    resolution_note: "Global aerial imagery (230 flood events, 64 countries, 2022-2024). VQA subset: 251 train / 43 test (counts filtered <= 80). Recommend USE_CV=True (5-fold CV) alongside official split."
+    default_use_cv: true
+    default_n_folds: 5
+    resolution_note: "Global aerial imagery (230 flood events, 64 countries, 2022-2024). Official VQA CSVs: 251 train / 43 test (note: all 43 official test images have is_flooded='yes', so 5-fold image-disjoint CV is enabled by default)."
     default_splits: ["train", "test"]
     has_val_split: false
     shared_cross_dataset_supported: true

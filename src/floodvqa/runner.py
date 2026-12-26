@@ -20,7 +20,7 @@ from floodvqa.eval import (
 )
 from floodvqa.models import Prediction, build_model
 from floodvqa.reporting import export_run_tables, generate_all_plots
-from floodvqa.utils import ensure_dir, get_device, get_hardware_info, load_jsonl, save_json, save_jsonl, set_seed
+from floodvqa.utils import ensure_dir, get_device, get_hardware_info, load_json, load_jsonl, save_json, save_jsonl, set_seed
 
 
 def _compute_run_cis(preds: List[Prediction], n_iters: int = 1000, seed: int = 42) -> Dict[str, Any]:
@@ -153,7 +153,7 @@ def run_experiment(cfg: ExperimentConfig) -> Dict[str, Any]:
     """Execute full end-to-end benchmark: download -> validate -> train/eval -> profile -> stats -> tables -> plots."""
     cfg = resolve_config_recipe(cfg)
     print(
-        f"[Recipe] {cfg.model_name} on {cfg.dataset_name} -> "
+        f"[Recipe] {cfg.model_name} on {cfg.dataset_name} (use_cv={cfg.use_cv}, n_folds={cfg.n_folds}) -> "
         f"epochs={cfg.epochs}, batch_size={cfg.batch_size}, eval_batch_size={cfg.eval_batch_size}, "
         f"grad_accum={cfg.grad_accum_steps}, lr={cfg.lr} | {cfg.recipe_source}",
         flush=True,
@@ -185,15 +185,20 @@ def run_experiment(cfg: ExperimentConfig) -> Dict[str, Any]:
     save_json(train_report, out_dir / "dataset_report.json")
     print(f"[Data] {cfg.dataset_name}: splits={ {k: v['num_qa'] for k, v in train_report['splits'].items()} } | leakage={train_report['image_leakage']}")
 
-    # K-fold cross-validation mode (ideal for AIFloodSense!)
+    # K-fold cross-validation mode (default ON for AIFloodSense!)
     if cfg.use_cv and not cross_ds:
         folds = make_kfold_bundles(train_bundle, n_folds=cfg.n_folds, seed=cfg.seed)
         fold_summaries: List[Dict[str, Any]] = []
         for fi, fb in enumerate(folds):
-            print(f"\n--- Fold {fi + 1}/{cfg.n_folds} ---")
+            print(f"\n--- Fold {fi + 1}/{cfg.n_folds} ---", flush=True)
             set_seed(cfg.seed + fi)
             fdir = ensure_dir(out_dir / f"fold_{fi}")
-            fs = _run_single_split(cfg, fb.train, fb.val, fb.test, fb.metadata, fdir, device)
+            existing_sum = fdir / "summary.json"
+            if cfg.resume_training and existing_sum.exists():
+                fs = load_json(existing_sum)
+                print(f"[Resume] Fold {fi + 1}/{cfg.n_folds} already completed (acc={fs['metrics']['overall_accuracy']*100:.2f}%), skipping.", flush=True)
+            else:
+                fs = _run_single_split(cfg, fb.train, fb.val, fb.test, fb.metadata, fdir, device)
             fold_summaries.append(fs)
         agg = aggregate_seed_summaries(fold_summaries)
         cv_summary = {
@@ -202,11 +207,12 @@ def run_experiment(cfg: ExperimentConfig) -> Dict[str, Any]:
             "dataset_name": cfg.dataset_name,
             "model_name": cfg.model_name,
             "run_mode": cfg.run_mode,
+            "recipe_source": cfg.recipe_source,
             "aggregate": agg,
             "folds": [fs["metrics"]["overall_accuracy"] for fs in fold_summaries],
         }
         save_json(cv_summary, out_dir / "cv_summary.json")
-        print(f"\n=== CV Complete ({cfg.n_folds} folds): {agg['overall_accuracy']} ===")
+        print(f"\n=== CV Complete ({cfg.n_folds} folds): {agg['overall_accuracy']} ===", flush=True)
         return cv_summary
 
     # Standard single-split or cross-dataset run

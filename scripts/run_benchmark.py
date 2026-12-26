@@ -20,7 +20,8 @@ def main():
     ap.add_argument("--mode", default="train_and_eval", choices=["zero_shot", "train_and_eval", "eval_only"])
     ap.add_argument("--exp-name", default=None)
     ap.add_argument("--shared-only", action="store_true")
-    ap.add_argument("--use-cv", action="store_true")
+    ap.add_argument("--use-cv", action="store_true", default=None, help="Force enable k-fold CV (default: auto from datasets.yaml)")
+    ap.add_argument("--no-cv", action="store_true", help="Force disable k-fold CV (e.g. run AIFloodSense official split)")
     ap.add_argument("--n-folds", type=int, default=5)
     ap.add_argument("--epochs", type=int, default=None, help="Override recommended epochs from configs/models.yaml")
     ap.add_argument("--batch-size", type=int, default=None, help="Override recommended batch_size")
@@ -52,7 +53,7 @@ def main():
         run_mode=args.mode,
         exp_name=args.exp_name,
         shared_subset_only=args.shared_only,
-        use_cv=args.use_cv,
+        use_cv=False if args.no_cv else args.use_cv,
         n_folds=args.n_folds,
         epochs=args.epochs,
         batch_size=args.batch_size,

@@ -53,8 +53,15 @@ def main():
                 "n_runs": agg.get("n_runs"),
                 "acc_mean": agg.get("overall_accuracy", {}).get("mean"),
                 "acc_std": agg.get("overall_accuracy", {}).get("std"),
+                "f1_macro_mean": agg.get("non_counting_f1_macro", {}).get("mean"),
+                "f1_macro_std": agg.get("non_counting_f1_macro", {}).get("std"),
+                "cnt_exact_mean": agg.get("counting_exact_acc", {}).get("mean"),
+                "cnt_within1_mean": agg.get("counting_within_1_acc", {}).get("mean"),
                 "rmse_mean": agg.get("counting_rmse", {}).get("mean"),
                 "rmse_std": agg.get("counting_rmse", {}).get("std"),
+                "mae_mean": agg.get("counting_mae", {}).get("mean"),
+                "consistency_mean": agg.get("consistency_rate", {}).get("mean"),
+                "ece_mean": agg.get("ece", {}).get("mean"),
                 "latency_ms_mean": agg.get("latency_mean_ms", {}).get("mean"),
             }
         )
@@ -78,8 +85,15 @@ def main():
                 "n_folds": agg.get("n_runs"),
                 "acc_mean": agg.get("overall_accuracy", {}).get("mean"),
                 "acc_std": agg.get("overall_accuracy", {}).get("std"),
+                "f1_macro_mean": agg.get("non_counting_f1_macro", {}).get("mean"),
+                "f1_macro_std": agg.get("non_counting_f1_macro", {}).get("std"),
+                "cnt_exact_mean": agg.get("counting_exact_acc", {}).get("mean"),
+                "cnt_within1_mean": agg.get("counting_within_1_acc", {}).get("mean"),
                 "rmse_mean": agg.get("counting_rmse", {}).get("mean"),
                 "rmse_std": agg.get("counting_rmse", {}).get("std"),
+                "mae_mean": agg.get("counting_mae", {}).get("mean"),
+                "consistency_mean": agg.get("consistency_rate", {}).get("mean"),
+                "ece_mean": agg.get("ece", {}).get("mean"),
                 "latency_ms_mean": agg.get("latency_mean_ms", {}).get("mean"),
             }
         )

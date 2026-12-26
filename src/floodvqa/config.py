@@ -62,7 +62,7 @@ class ExperimentConfig:
     seed: int = 42
     seeds: Optional[List[int]] = None  # optional multi-seed loop in runner (mean ± std!)
     deterministic: bool = False
-    use_cv: bool = False
+    use_cv: Optional[bool] = None  # None -> auto from datasets.yaml (aifloodsense=True, floodnet=False)
     n_folds: int = 5
     val_ratio_if_missing: float = 0.15  # used only for early stopping on AIFloodSense official split
     max_train_samples: Optional[int] = None
@@ -129,7 +129,17 @@ class ExperimentConfig:
 
 
 def resolve_config_recipe(cfg: ExperimentConfig) -> ExperimentConfig:
-    """Fill any None training hyperparameter from configs/models.yaml recommended_recipe."""
+    """Resolve dataset CV default & model recommended_recipe for any None fields."""
+    if cfg.use_cv is None:
+        cross_ds = bool(cfg.eval_dataset_name and cfg.eval_dataset_name != cfg.dataset_name)
+        if cross_ds:
+            cfg.use_cv = False
+        else:
+            ds_preset = get_dataset_presets().get(cfg.dataset_name, {})
+            cfg.use_cv = bool(ds_preset.get("default_use_cv", False))
+            if cfg.use_cv and "default_n_folds" in ds_preset:
+                cfg.n_folds = int(ds_preset["default_n_folds"])
+
     rec = get_recommended_recipe(cfg.model_name, cfg.dataset_name)
     overridden = []
     for key in ("epochs", "batch_size", "eval_batch_size", "grad_accum_steps", "lr"):

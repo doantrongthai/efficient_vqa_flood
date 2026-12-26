@@ -309,6 +309,7 @@ def test_end_to_end_runner_tables_and_plots(tmp_path: Path):
         dataset_name="aifloodsense",
         model_name="majority_class",
         run_mode="zero_shot",
+        use_cv=False,
         local_dataset_dir=str(aifs_dir),
         output_root=str(tmp_path / "outputs"),
         data_root=str(tmp_path / "data"),
@@ -344,6 +345,7 @@ def test_end_to_end_runner_tables_and_plots(tmp_path: Path):
         dataset_name="aifloodsense",
         model_name="majority_class",
         run_mode="zero_shot",
+        use_cv=False,
         seeds=[1, 2],
         local_dataset_dir=str(aifs_dir),
         output_root=str(tmp_path / "outputs_ms"),
@@ -407,6 +409,7 @@ def test_ultra_light_bilstm_end_to_end_and_kd(tmp_path: Path):
         dataset_name="aifloodsense",
         model_name="tiny_cnn_bilstm_scratch",
         run_mode="train_and_eval",
+        use_cv=False,
         local_dataset_dir=str(aifs_dir),
         output_root=str(tmp_path / "out_ul"),
         data_root=str(tmp_path / "data_ul"),
@@ -431,6 +434,7 @@ def test_ultra_light_bilstm_end_to_end_and_kd(tmp_path: Path):
         dataset_name="aifloodsense",
         model_name="tiny_cnn_bilstm_scratch",
         run_mode="eval_only",
+        use_cv=False,
         checkpoint_path=ckpt_dir,
         local_dataset_dir=str(aifs_dir),
         output_root=str(tmp_path / "out_ul_eval"),
@@ -450,6 +454,7 @@ def test_ultra_light_bilstm_end_to_end_and_kd(tmp_path: Path):
         dataset_name="aifloodsense",
         model_name="mobilenetv3_bilstm_evkd",
         run_mode="train_and_eval",
+        use_cv=False,
         local_dataset_dir=str(aifs_dir),
         output_root=str(tmp_path / "out_ul"),
         data_root=str(tmp_path / "data_ul"),
@@ -475,6 +480,7 @@ def test_ultra_light_bilstm_end_to_end_and_kd(tmp_path: Path):
         dataset_name="aifloodsense",
         model_name="mobilenetv3_bilstm_evkd",
         run_mode="train_and_eval",
+        use_cv=False,
         exp_name="evkd_noclamp_test",
         local_dataset_dir=str(aifs_dir),
         output_root=str(tmp_path / "out_ul"),
@@ -499,6 +505,7 @@ def test_ultra_light_bilstm_end_to_end_and_kd(tmp_path: Path):
         dataset_name="aifloodsense",
         model_name="mobilenetv3_bilstm_evkd",
         run_mode="train_and_eval",
+        use_cv=False,
         exp_name="evkd_external_test",
         local_dataset_dir=str(aifs_dir),
         output_root=str(tmp_path / "out_ul"),
@@ -944,6 +951,16 @@ def test_recommended_recipe_auto_resolution():
     assert cfg.lr == 3e-4
     assert "manual overrides: epochs=25" in (cfg.recipe_source or "")
 
+    # Auto CV resolution: aifloodsense -> 5-fold CV ON, floodnet -> OFF, cross-dataset -> OFF
+    c_ai = resolve_config_recipe(ExperimentConfig(dataset_name="aifloodsense", model_name="kane2022_cnx_mul"))
+    assert c_ai.use_cv is True and c_ai.n_folds == 5
+    c_fn = resolve_config_recipe(ExperimentConfig(dataset_name="floodnet", model_name="kane2022_cnx_mul"))
+    assert c_fn.use_cv is False
+    c_cross = resolve_config_recipe(ExperimentConfig(dataset_name="aifloodsense", eval_dataset_name="floodnet", model_name="kane2022_cnx_mul"))
+    assert c_cross.use_cv is False
+    c_override = resolve_config_recipe(ExperimentConfig(dataset_name="aifloodsense", model_name="kane2022_cnx_mul", use_cv=False))
+    assert c_override.use_cv is False
+
 
 def test_resume_continue_training(tmp_path: Path):
     """Verify atomic per-epoch checkpointing, continue training (2 -> 4 ep), and val_acc_subset plotting."""
@@ -971,6 +988,7 @@ def test_resume_continue_training(tmp_path: Path):
         dataset_name="aifloodsense",
         model_name="tiny_cnn_bilstm_scratch",
         run_mode="train_and_eval",
+        use_cv=False,
         exp_name="resume_smoke",
         local_dataset_dir=str(aifs_dir),
         output_root=str(tmp_path / "out_res"),
