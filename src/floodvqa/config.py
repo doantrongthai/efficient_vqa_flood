@@ -104,6 +104,8 @@ class ExperimentConfig:
     save_plots: bool = True
     save_checkpoint: bool = False
     checkpoint_path: Optional[str] = None  # optional path to load weights for eval_only / cross-dataset transfer
+    resume_training: bool = True  # atomic per-epoch checkpointing & auto-resume ("continue training")
+    resume_dir: Optional[str] = None  # None -> auto-set to <out_dir>/_resume per run/fold/seed
     save_env_freeze: bool = True
     device: str = "auto"
 

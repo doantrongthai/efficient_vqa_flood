@@ -19,6 +19,7 @@ import torch.nn.functional as F
 from floodvqa.models.base import BaseVQAModel, Prediction, make_prediction, register_model
 from floodvqa.models.fusion_baseline import _count_torch_params
 from floodvqa.schema import VQASample
+from floodvqa.utils import atomic_torch_save, load_resume_checkpoint
 
 
 from PIL import Image
@@ -138,8 +139,21 @@ class ViLTModel(BaseVQAModel):
         history: List[Dict[str, Any]] = []
         best_acc = -1.0
         best_state = None
+        start_epoch = 1
+        resumed_from = 0
 
-        for ep in range(1, self.cfg.epochs + 1):
+        resume_ckpt = load_resume_checkpoint(self.cfg.resume_dir) if self.cfg.resume_training else None
+        if resume_ckpt is not None:
+            self.model.load_state_dict({k: v.to(self.device) for k, v in resume_ckpt["model_state"].items()})
+            optimizer.load_state_dict(resume_ckpt["optimizer_state"])
+            best_acc = float(resume_ckpt.get("best_score", -1.0))
+            best_state = resume_ckpt.get("best_state")
+            history = list(resume_ckpt.get("history", []))
+            resumed_from = int(resume_ckpt.get("epoch", 0))
+            start_epoch = resumed_from + 1
+            print(f"[{self.model_name}] Resumed from epoch {resumed_from}/{self.cfg.epochs} (best_val={best_acc:.5f})", flush=True)
+
+        for ep in range(start_epoch, self.cfg.epochs + 1):
             self.model.train()
             rng = list(range(len(trainable)))
             import random
@@ -181,12 +195,26 @@ class ViLTModel(BaseVQAModel):
                     best_acc = vacc
                     best_state = {k: v.detach().cpu().clone() for k, v in self.model.state_dict().items()}
             history.append(ep_info)
+            if self.cfg.resume_training and self.cfg.resume_dir:
+                from pathlib import Path
+
+                atomic_torch_save(
+                    {
+                        "epoch": ep,
+                        "model_state": {k: v.detach().cpu() for k, v in self.model.state_dict().items()},
+                        "optimizer_state": optimizer.state_dict(),
+                        "best_score": best_acc,
+                        "best_state": best_state,
+                        "history": history,
+                    },
+                    Path(self.cfg.resume_dir) / "epoch_state.pt",
+                )
             print(f"[{self.model_name}] Epoch {ep}/{self.cfg.epochs} | {ep_info}", flush=True)
 
         if best_state is not None:
             self.model.load_state_dict({k: v.to(self.device) for k, v in best_state.items()})
         self.train_history = history
-        return {"trained": True, "epochs": self.cfg.epochs, "best_val_acc": best_acc, "history": history}
+        return {"trained": True, "epochs": self.cfg.epochs, "resumed_from_epoch": resumed_from, "best_val_acc": best_acc, "history": history}
 
     @torch.no_grad()
     def predict(self, samples: List[VQASample]) -> List[Prediction]:
@@ -362,7 +390,23 @@ class _GenerativeHFVLMBase(BaseVQAModel):
         history: List[Dict[str, Any]] = []
         best_score = -1.0
         best_trainable_state = None
+        start_epoch = 1
+        resumed_from = 0
         import random
+
+        resume_ckpt = load_resume_checkpoint(self.cfg.resume_dir) if self.cfg.resume_training else None
+        if resume_ckpt is not None and "trainable_state" in resume_ckpt:
+            with torch.no_grad():
+                for n, p in trainable_named:
+                    if n in resume_ckpt["trainable_state"]:
+                        p.copy_(resume_ckpt["trainable_state"][n].to(p.device, dtype=p.dtype))
+            optimizer.load_state_dict(resume_ckpt["optimizer_state"])
+            best_score = float(resume_ckpt.get("best_score", -1.0))
+            best_trainable_state = resume_ckpt.get("best_state")
+            history = list(resume_ckpt.get("history", []))
+            resumed_from = int(resume_ckpt.get("epoch", 0))
+            start_epoch = resumed_from + 1
+            print(f"[{self.model_name}] Resumed LoRA/trainable state from epoch {resumed_from}/{self.cfg.epochs} (best_val_sub={best_score:.5f})", flush=True)
 
         # Deterministic fixed validation slice for checkpoint selection
         val_slice = []
@@ -375,7 +419,7 @@ class _GenerativeHFVLMBase(BaseVQAModel):
                 val_slice = val_samples[::step_sz][:max_v]
 
         n_tr = len(train_samples)
-        for ep in range(1, self.cfg.epochs + 1):
+        for ep in range(start_epoch, self.cfg.epochs + 1):
             t0 = time.perf_counter()
             self.model.train()
             order = list(range(n_tr))
@@ -418,6 +462,20 @@ class _GenerativeHFVLMBase(BaseVQAModel):
                 if hasattr(self.model, "config") and hasattr(self.model.config, "use_cache"):
                     self.model.config.use_cache = False
             history.append(ep_info)
+            if self.cfg.resume_training and self.cfg.resume_dir:
+                from pathlib import Path
+
+                atomic_torch_save(
+                    {
+                        "epoch": ep,
+                        "trainable_state": {n: p.detach().cpu() for n, p in trainable_named},
+                        "optimizer_state": optimizer.state_dict(),
+                        "best_score": best_score,
+                        "best_state": best_trainable_state,
+                        "history": history,
+                    },
+                    Path(self.cfg.resume_dir) / "epoch_state.pt",
+                )
             print(f"[{self.model_name}] Epoch {ep}/{self.cfg.epochs} | {ep_info}", flush=True)
 
         if best_trainable_state is not None:
@@ -428,6 +486,7 @@ class _GenerativeHFVLMBase(BaseVQAModel):
         return {
             "trained": True,
             "epochs": self.cfg.epochs,
+            "resumed_from_epoch": resumed_from,
             "best_val_acc_subset": best_score if best_trainable_state is not None else None,
             "history": history,
         }

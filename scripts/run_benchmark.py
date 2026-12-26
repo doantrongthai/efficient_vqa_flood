@@ -32,6 +32,8 @@ def main():
     ap.add_argument("--deterministic", action="store_true")
     ap.add_argument("--save-ckpt", action="store_true")
     ap.add_argument("--ckpt-path", default=None, help="Checkpoint dir to load for eval_only / cross-dataset eval")
+    ap.add_argument("--no-resume", action="store_true", help="Disable atomic per-epoch resume checkpointing")
+    ap.add_argument("--resume-dir", default=None, help="Custom directory containing epoch_state.pt to continue training")
     ap.add_argument("--max-train", type=int, default=None)
     ap.add_argument("--max-eval", type=int, default=None)
     ap.add_argument("--data-root", default="./data")
@@ -62,6 +64,8 @@ def main():
         deterministic=args.deterministic,
         save_checkpoint=args.save_ckpt,
         checkpoint_path=args.ckpt_path,
+        resume_training=not args.no_resume,
+        resume_dir=args.resume_dir,
         max_train_samples=args.max_train,
         max_eval_samples=args.max_eval,
         data_root=args.data_root,

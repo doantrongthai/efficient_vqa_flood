@@ -907,6 +907,81 @@ def test_recommended_recipe_auto_resolution():
     assert "manual overrides: epochs=25" in (cfg.recipe_source or "")
 
 
+def test_resume_continue_training(tmp_path: Path):
+    """Verify atomic per-epoch checkpointing, continue training (2 -> 4 ep), and val_acc_subset plotting."""
+    from floodvqa.reporting.plots import plot_training_curve
+
+    aifs_dir = tmp_path / "aifs_res"
+    img_dir = aifs_dir / "images"
+    rows = []
+    for i in range(10):
+        _make_dummy_image(img_dir / f"r_{i}.jpg", size=(224, 224))
+        rows.append(
+            {
+                "image": f"r_{i}.jpg",
+                "buildings": 3 + (i % 4),
+                "flooded_buildings": i % 2,
+                "environment": "rural" if i % 2 == 0 else "urban/peri-urban",
+                "sky": "yes",
+                "flooded": "yes" if i % 2 == 0 else "no",
+                "split": "train" if i < 7 else "test",
+            }
+        )
+    pd.DataFrame(rows).to_csv(aifs_dir / "meta.csv", index=False)
+
+    base_kwargs = dict(
+        dataset_name="aifloodsense",
+        model_name="tiny_cnn_bilstm_scratch",
+        run_mode="train_and_eval",
+        exp_name="resume_smoke",
+        local_dataset_dir=str(aifs_dir),
+        output_root=str(tmp_path / "out_res"),
+        data_root=str(tmp_path / "data_res"),
+        batch_size=8,
+        eval_batch_size=8,
+        lr=1e-3,
+        bootstrap_iters=20,
+        profile_warmup=1,
+        profile_iters=1,
+        resume_training=True,
+        save_plots=False,
+        save_env_freeze=False,
+        device="cpu",
+    )
+
+    s2 = run_experiment(ExperimentConfig(**base_kwargs, epochs=2))
+    assert s2["train_info"]["resumed_from_epoch"] == 0
+    assert len(s2["train_info"]["history"]) == 2
+    assert (tmp_path / "out_res" / "resume_smoke" / "_resume" / "epoch_state.pt").exists()
+
+    # Bump epochs 2 -> 4 on same exp_name -> seamlessly continues from epoch 3!
+    s4 = run_experiment(ExperimentConfig(**base_kwargs, epochs=4))
+    assert s4["train_info"]["resumed_from_epoch"] == 2
+    assert [h["epoch"] for h in s4["train_info"]["history"]] == [1, 2, 3, 4]
+
+    # Re-running with epochs=4 again skips training cleanly (already completed)
+    s4_again = run_experiment(ExperimentConfig(**base_kwargs, epochs=4))
+    assert s4_again["train_info"]["resumed_from_epoch"] == 4
+    assert len(s4_again["train_info"]["history"]) == 4
+
+    # Verify plot_training_curve handles generative VLM `val_acc_subset`
+    curve_dir = tmp_path / "curve_out"
+    curve_dir.mkdir(parents=True, exist_ok=True)
+    saved_figs = plot_training_curve(
+        {
+            "model_name": "qwen2_vl_2b",
+            "train_info": {
+                "history": [
+                    {"epoch": 1, "train_loss": 1.5, "val_acc_subset": 0.4},
+                    {"epoch": 2, "train_loss": 1.1, "val_acc_subset": 0.55},
+                ]
+            },
+        },
+        curve_dir,
+    )
+    assert len(saved_figs) == 2
+
+
 def test_notebook_json_is_valid():
     nb_path = REPO_ROOT / "notebooks" / "Efficient_VQA_Flood_Colab_T4.ipynb"
     assert nb_path.exists()

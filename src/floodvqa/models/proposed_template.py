@@ -31,7 +31,7 @@ from floodvqa.data.transforms import build_eval_transform, build_train_transform
 from floodvqa.models.base import BaseVQAModel, Prediction, make_prediction, register_model
 from floodvqa.models.fusion_baseline import _VQATorchDataset, _count_torch_params
 from floodvqa.schema import VQASample
-from floodvqa.utils import get_amp_dtype
+from floodvqa.utils import atomic_torch_save, get_amp_dtype, load_resume_checkpoint
 
 
 class MicroEvidenceModule(nn.Module):
@@ -205,7 +205,14 @@ class ProposedEdgeVQAModel(BaseVQAModel):
         return 0
 
     def fit(self, train_samples: List[VQASample], val_samples: List[VQASample]) -> Dict[str, Any]:
-        self._build_vocab(train_samples)
+        from pathlib import Path
+
+        resume_ckpt = load_resume_checkpoint(self.cfg.resume_dir) if self.cfg.resume_training else None
+        if resume_ckpt is not None and "extra" in resume_ckpt:
+            self.ans2idx = {str(k): int(v) for k, v in resume_ckpt["extra"]["ans2idx"].items()}
+            self.idx2ans = {v: k for k, v in self.ans2idx.items()}
+        else:
+            self._build_vocab(train_samples)
         self._init_net()
         assert self.net is not None
 
@@ -239,8 +246,24 @@ class ProposedEdgeVQAModel(BaseVQAModel):
         best_score = -1.0
         best_state = None
         history: List[Dict[str, Any]] = []
+        start_epoch = 1
+        resumed_from = 0
 
-        for ep in range(1, self.cfg.epochs + 1):
+        if resume_ckpt is not None:
+            self.net.load_state_dict({k: v.to(self.device) for k, v in resume_ckpt["model_state"].items()})
+            optimizer.load_state_dict(resume_ckpt["optimizer_state"])
+            scheduler.load_state_dict(resume_ckpt["scheduler_state"])
+            scheduler.T_max = total_steps
+            if scaler.is_enabled() and resume_ckpt.get("scaler_state"):
+                scaler.load_state_dict(resume_ckpt["scaler_state"])
+            best_score = float(resume_ckpt.get("best_score", -1.0))
+            best_state = resume_ckpt.get("best_state")
+            history = list(resume_ckpt.get("history", []))
+            resumed_from = int(resume_ckpt.get("epoch", 0))
+            start_epoch = resumed_from + 1
+            print(f"[{self.model_name}] Resumed from epoch {resumed_from}/{self.cfg.epochs} (best_val={best_score:.5f})", flush=True)
+
+        for ep in range(start_epoch, self.cfg.epochs + 1):
             t0 = time.perf_counter()
             self.net.train()
             running_loss = 0.0
@@ -315,12 +338,27 @@ class ProposedEdgeVQAModel(BaseVQAModel):
                     best_score = vacc
                     best_state = {k: v.detach().cpu().clone() for k, v in self.net.state_dict().items()}
             history.append(ep_info)
+            if self.cfg.resume_training and self.cfg.resume_dir:
+                atomic_torch_save(
+                    {
+                        "epoch": ep,
+                        "model_state": {k: v.detach().cpu() for k, v in self.net.state_dict().items()},
+                        "optimizer_state": optimizer.state_dict(),
+                        "scheduler_state": scheduler.state_dict(),
+                        "scaler_state": scaler.state_dict() if scaler.is_enabled() else None,
+                        "best_score": best_score,
+                        "best_state": best_state,
+                        "history": history,
+                        "extra": {"ans2idx": self.ans2idx},
+                    },
+                    Path(self.cfg.resume_dir) / "epoch_state.pt",
+                )
             print(f"[{self.model_name}] Epoch {ep}/{self.cfg.epochs} | {ep_info}", flush=True)
 
         if best_state is not None:
             self.net.load_state_dict({k: v.to(self.device) for k, v in best_state.items()})
         self.train_history = history
-        return {"trained": True, "epochs": self.cfg.epochs, "best_val_acc": best_score, "history": history}
+        return {"trained": True, "epochs": self.cfg.epochs, "resumed_from_epoch": resumed_from, "best_val_acc": best_score, "history": history}
 
     @torch.no_grad()
     def predict(self, samples: List[VQASample]) -> List[Prediction]:

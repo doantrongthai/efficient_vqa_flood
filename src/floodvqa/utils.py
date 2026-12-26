@@ -9,7 +9,7 @@ import random
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List
+from typing import Any, Dict, Iterable, List, Optional
 
 import numpy as np
 
@@ -121,9 +121,35 @@ def ensure_dir(path: str | Path) -> Path:
 def save_json(obj: Any, path: str | Path, indent: int = 2) -> Path:
     p = Path(path)
     ensure_dir(p.parent)
-    with p.open("w", encoding="utf-8") as f:
+    tmp = p.with_name(p.name + ".tmp")
+    with tmp.open("w", encoding="utf-8") as f:
         json.dump(obj, f, indent=indent, ensure_ascii=False, default=_json_default)
+    os.replace(tmp, p)
     return p
+
+
+def atomic_torch_save(obj: Any, path: str | Path) -> Path:
+    """Write a PyTorch checkpoint atomically so disconnects never corrupt the previous epoch."""
+    import torch
+
+    p = Path(path)
+    ensure_dir(p.parent)
+    tmp = p.with_name(p.name + ".tmp")
+    torch.save(obj, tmp)
+    os.replace(tmp, p)
+    return p
+
+
+def load_resume_checkpoint(resume_dir: Optional[str | Path], device: str = "cpu") -> Optional[Dict[str, Any]]:
+    """Load `<resume_dir>/epoch_state.pt` if present, else return None."""
+    if not resume_dir:
+        return None
+    p = Path(resume_dir) / "epoch_state.pt"
+    if not p.exists():
+        return None
+    import torch
+
+    return torch.load(p, map_location="cpu", weights_only=False)
 
 
 def load_json(path: str | Path) -> Any:

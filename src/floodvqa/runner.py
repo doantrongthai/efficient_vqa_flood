@@ -64,8 +64,12 @@ def _run_single_split(
     device: str,
 ) -> Dict[str, Any]:
     t_start = time.perf_counter()
-    _save_repro_snapshot(cfg, out_dir)
-    model = build_model(cfg, device=device)
+    # Assign isolated per-run/per-fold/per-seed resume dir unless explicitly provided
+    run_cfg = ExperimentConfig(**cfg.to_dict())
+    if run_cfg.resume_training and not run_cfg.resume_dir:
+        run_cfg.resume_dir = str(out_dir / "_resume")
+    _save_repro_snapshot(run_cfg, out_dir)
+    model = build_model(run_cfg, device=device)
 
     if cfg.checkpoint_path:
         print(f"[Checkpoint] Loading weights from {cfg.checkpoint_path}")
@@ -128,7 +132,7 @@ def _run_single_split(
         "run_mode": cfg.run_mode,
         "recipe_source": cfg.recipe_source,
         "seed": cfg.seed,
-        "config": cfg.to_dict(),
+        "config": run_cfg.to_dict(),
         "dataset_meta": dataset_meta,
         "hardware": get_hardware_info(),
         "train_info": train_info,

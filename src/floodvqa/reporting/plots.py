@@ -202,7 +202,7 @@ def plot_training_curve(summary: Dict[str, Any], out_dir: Path) -> List[Path]:
         return []
     epochs = [h.get("epoch", i + 1) for i, h in enumerate(hist)]
     losses = [h.get("train_loss") for h in hist]
-    val_accs = [h.get("val_acc") for h in hist]
+    val_accs = [h.get("val_acc") if h.get("val_acc") is not None else h.get("val_acc_subset") for h in hist]
 
     fig, ax1 = plt.subplots(figsize=(6.2, 3.8))
     if any(v is not None for v in losses):

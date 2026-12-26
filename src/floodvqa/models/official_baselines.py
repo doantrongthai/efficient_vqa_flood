@@ -42,7 +42,7 @@ from floodvqa.third_party.kane2022_floodnet_vqa import (
 )
 from floodvqa.third_party.openvqa_mfb.net import Net as OpenVQAMFBNet
 from floodvqa.third_party.openvqa_mfb.net import OpenVQAMFBCfgs
-from floodvqa.utils import ensure_dir, get_amp_dtype, load_json, save_json
+from floodvqa.utils import atomic_torch_save, ensure_dir, get_amp_dtype, load_json, load_resume_checkpoint, save_json
 
 
 def _sum_module_params(modules: List[Optional[nn.Module]]) -> Dict[str, Any]:
@@ -243,7 +243,12 @@ class Kane2022OfficialModel(BaseVQAModel):
 
     def fit(self, train_samples: List[VQASample], val_samples: List[VQASample]) -> Dict[str, Any]:
         self._load_encoders()
-        self._build_vocab(train_samples)
+        resume_ckpt = load_resume_checkpoint(self.cfg.resume_dir) if self.cfg.resume_training else None
+        if resume_ckpt is not None and "extra" in resume_ckpt:
+            self.ans2idx = {str(k): int(v) for k, v in resume_ckpt["extra"]["ans2idx"].items()}
+            self.idx2ans = {v: k for k, v in self.ans2idx.items()}
+        else:
+            self._build_vocab(train_samples)
         if self.head is None:
             self._init_head()
         assert self.head is not None
@@ -280,8 +285,20 @@ class Kane2022OfficialModel(BaseVQAModel):
         best_score = -1.0
         best_state = None
         history: List[Dict[str, Any]] = []
+        start_epoch = 1
+        resumed_from = 0
 
-        for ep in range(1, self.cfg.epochs + 1):
+        if resume_ckpt is not None:
+            self.head.load_state_dict({k: v.to(self.device) for k, v in resume_ckpt["model_state"].items()})
+            optimizer.load_state_dict(resume_ckpt["optimizer_state"])
+            best_score = float(resume_ckpt.get("best_score", -1.0))
+            best_state = resume_ckpt.get("best_state")
+            history = list(resume_ckpt.get("history", []))
+            resumed_from = int(resume_ckpt.get("epoch", 0))
+            start_epoch = resumed_from + 1
+            print(f"[{self.model_name}] Resumed from epoch {resumed_from}/{self.cfg.epochs} (best_val={best_score:.5f})", flush=True)
+
+        for ep in range(start_epoch, self.cfg.epochs + 1):
             t0 = time.perf_counter()
             self.head.train()
             running_loss = 0.0
@@ -313,6 +330,19 @@ class Kane2022OfficialModel(BaseVQAModel):
                     best_score = vacc
                     best_state = {k: v.detach().cpu().clone() for k, v in self.head.state_dict().items()}
             history.append(ep_info)
+            if self.cfg.resume_training and self.cfg.resume_dir:
+                atomic_torch_save(
+                    {
+                        "epoch": ep,
+                        "model_state": {k: v.detach().cpu() for k, v in self.head.state_dict().items()},
+                        "optimizer_state": optimizer.state_dict(),
+                        "best_score": best_score,
+                        "best_state": best_state,
+                        "history": history,
+                        "extra": {"ans2idx": self.ans2idx},
+                    },
+                    Path(self.cfg.resume_dir) / "epoch_state.pt",
+                )
             print(f"[{self.model_name}] Epoch {ep}/{self.cfg.epochs} | {ep_info}", flush=True)
 
         if best_state is not None:
@@ -321,6 +351,7 @@ class Kane2022OfficialModel(BaseVQAModel):
         return {
             "trained": True,
             "epochs": self.cfg.epochs,
+            "resumed_from_epoch": resumed_from,
             "best_val_acc": best_score,
             "lr_used": lr,
             "num_classes": len(self.ans2idx),
@@ -557,7 +588,16 @@ class OpenVQAMFBOfficialModel(BaseVQAModel):
 
     def fit(self, train_samples: List[VQASample], val_samples: List[VQASample]) -> Dict[str, Any]:
         self._load_vision_encoder()
-        self._build_vocab(train_samples)
+        resume_ckpt = load_resume_checkpoint(self.cfg.resume_dir) if self.cfg.resume_training else None
+        if resume_ckpt is not None and "extra" in resume_ckpt:
+            ex = resume_ckpt["extra"]
+            self.ans2idx = {str(k): int(v) for k, v in ex["ans2idx"].items()}
+            self.idx2ans = {v: k for k, v in self.ans2idx.items()}
+            self.tokenizer = SimpleWordTokenizer(vocab=ex["vocab"], max_len=int(ex["max_len"]))
+            if ex.get("feat_shape"):
+                self.feat_shape = (int(ex["feat_shape"][0]), int(ex["feat_shape"][1]))
+        else:
+            self._build_vocab(train_samples)
         if self.net is None:
             self._init_net()
         assert self.net is not None and self.tokenizer is not None
@@ -596,8 +636,20 @@ class OpenVQAMFBOfficialModel(BaseVQAModel):
         best_score = -1.0
         best_state = None
         history: List[Dict[str, Any]] = []
+        start_epoch = 1
+        resumed_from = 0
 
-        for ep in range(1, self.cfg.epochs + 1):
+        if resume_ckpt is not None:
+            self.net.load_state_dict({k: v.to(self.device) for k, v in resume_ckpt["model_state"].items()})
+            optimizer.load_state_dict(resume_ckpt["optimizer_state"])
+            best_score = float(resume_ckpt.get("best_score", -1.0))
+            best_state = resume_ckpt.get("best_state")
+            history = list(resume_ckpt.get("history", []))
+            resumed_from = int(resume_ckpt.get("epoch", 0))
+            start_epoch = resumed_from + 1
+            print(f"[{self.model_name}] Resumed from epoch {resumed_from}/{self.cfg.epochs} (best_val={best_score:.5f})", flush=True)
+
+        for ep in range(start_epoch, self.cfg.epochs + 1):
             t0 = time.perf_counter()
             self.net.train()
             running_loss = 0.0
@@ -630,6 +682,24 @@ class OpenVQAMFBOfficialModel(BaseVQAModel):
                     best_score = vacc
                     best_state = {k: v.detach().cpu().clone() for k, v in self.net.state_dict().items()}
             history.append(ep_info)
+            if self.cfg.resume_training and self.cfg.resume_dir:
+                atomic_torch_save(
+                    {
+                        "epoch": ep,
+                        "model_state": {k: v.detach().cpu() for k, v in self.net.state_dict().items()},
+                        "optimizer_state": optimizer.state_dict(),
+                        "best_score": best_score,
+                        "best_state": best_state,
+                        "history": history,
+                        "extra": {
+                            "ans2idx": self.ans2idx,
+                            "vocab": self.tokenizer.vocab,
+                            "max_len": self.tokenizer.max_len,
+                            "feat_shape": list(self.feat_shape) if self.feat_shape else None,
+                        },
+                    },
+                    Path(self.cfg.resume_dir) / "epoch_state.pt",
+                )
             print(f"[{self.model_name}] Epoch {ep}/{self.cfg.epochs} | {ep_info}", flush=True)
 
         if best_state is not None:
@@ -638,6 +708,7 @@ class OpenVQAMFBOfficialModel(BaseVQAModel):
         return {
             "trained": True,
             "epochs": self.cfg.epochs,
+            "resumed_from_epoch": resumed_from,
             "best_val_acc": best_score,
             "lr_used": lr,
             "mode": mode,
