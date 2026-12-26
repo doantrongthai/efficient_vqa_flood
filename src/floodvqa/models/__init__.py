@@ -9,7 +9,14 @@ from floodvqa.models.base import (
 )
 
 # Register built-in backends via side-effect imports
-from floodvqa.models import fusion_baseline, hf_vlm, proposed_template, sanity, ultra_light  # noqa: F401
+from floodvqa.models import (  # noqa: F401
+    fusion_baseline,
+    hf_vlm,
+    official_baselines,
+    proposed_template,
+    sanity,
+    ultra_light,
+)
 
 __all__ = [
     "BaseVQAModel",

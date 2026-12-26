@@ -37,7 +37,7 @@ class ExperimentConfig:
     exp_name: Optional[str] = None
 
     # Cross-dataset evaluation (optional)
-    eval_dataset_name: Optional[str] = None  # e.g., train on floodnet_hf, test on aifloodsense
+    eval_dataset_name: Optional[str] = None  # e.g., train on floodnet, test on aifloodsense
     shared_subset_only: bool = False  # automatically forced True when dataset_name != eval_dataset_name
 
     # Reproducibility & splits

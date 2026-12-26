@@ -17,6 +17,10 @@ Modular, **A\*/Q1-ready Edge VQA benchmark framework** for **FloodNet-VQA** and 
 - **Cross-dataset alignment** on the 3 shared semantic tasks: `total_buildings`, `flooded_buildings`, `is_flooded`.
 - **Edge-ready model zoo** (`configs/models.yaml`, all standardized to **224×224** input):
   - Tier 1 Sanity: `majority_class`
+  - **Official Vendored Published Baselines** (verbatim from official repos — see [`THIRD_PARTY_NOTICES.md`](src/floodvqa/third_party/THIRD_PARTY_NOTICES.md)):
+    - `sahilkhose/floodnet_vqa@baff897cb12a` (Apache-2.0): `kane2022_cnx_mul`, `kane2022_r50_mul`, `kane2022_cnx_cat`, `kane2022_cnx_attn`
+    - `MILVLG/openvqa@f8f9966f202d` (Apache-2.0/MIT): `mfb_coatt_official`, `mfh_coatt_official`
+    - *(Verified NO public official code released for SAM-VQA, DiViNeCaps, DeVANet, ZeShot-VQA, ThiFAN-VQA — cite published numbers separately with `*`, never re-implemented.)*
   - **Tier 2 Ultra-Light BiLSTM (< 5M params, ONNX/MCU friendly!)**: `tiny_cnn_bilstm_scratch` (100% from scratch), `mobilenetv3_bilstm`, **`mobilenetv3_bilstm_evkd`** (Evidence + Logic Consistency + Confidence + External/EMA KD)
   - Tier 3 Lightweight Non-LLM: `convnext_tiny_distilbert_mul`, `resnet50_roberta_mul`, `mobilenetv4_minilm_mul`, `fastvit_minilm_mul`
   - Tier 4 Classic & Edge VLMs (T4 4-bit QLoRA/LoRA): `vilt_b32`, `blip2_opt_2_7b`, `smolvlm_500m`, `smolvlm_2b`, `qwen2_vl_2b`, `qwen2_5_vl_3b`

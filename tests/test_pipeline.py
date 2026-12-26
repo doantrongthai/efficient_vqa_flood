@@ -97,8 +97,17 @@ def test_presets_and_registry():
     assert "convnext_tiny_distilbert_mul" in ms
     assert "qwen2_vl_2b" in ms
     assert "proposed_edge_vqa" in ms
+    for name in (
+        "kane2022_cnx_mul",
+        "kane2022_r50_mul",
+        "kane2022_cnx_cat",
+        "kane2022_cnx_attn",
+        "mfb_coatt_official",
+        "mfh_coatt_official",
+    ):
+        assert name in ms
     backends = list_registered_backends()
-    for b in ("majority", "fusion", "vilt", "blip2", "smolvlm", "qwen_vl", "proposed_template"):
+    for b in ("majority", "fusion", "vilt", "blip2", "smolvlm", "qwen_vl", "proposed_template", "ultra_light", "kane2022", "openvqa_mfb"):
         assert b in backends
 
 
@@ -444,6 +453,255 @@ def test_ultra_light_bilstm_end_to_end_and_kd(tmp_path: Path):
     )
     s_kd = run_experiment(cfg_kd)
     assert s_kd["train_info"]["kd_mode"] == "external_teacher"
+
+
+def test_kane2022_official_forward_equivalence():
+    """Verify vendored sahilkhose/floodnet_vqa models match upstream equations identically."""
+    from floodvqa.third_party.kane2022_floodnet_vqa import (
+        VQAModel,
+        VQAModelAdd,
+        VQAModelAttention,
+        VQAModelProduct,
+    )
+
+    torch.manual_seed(0)
+    img_1536 = torch.randn(4, 1536)
+    img_2048 = torch.randn(4, 2048)
+    txt_1024 = torch.randn(4, 1024)
+
+    # 1. Concat (Cell 19)
+    m_cat = VQAModel().eval()
+    assert m_cat.linstack[0].in_features == 1536 + 1024
+    assert m_cat.linstack[-1].out_features == 56
+    with torch.no_grad():
+        got = m_cat((img_1536, txt_1024))
+        ref = m_cat.linstack(torch.concat([img_1536, txt_1024], dim=-1))
+    assert got.shape == (4, 56)
+    assert torch.allclose(got, ref, atol=1e-6)
+
+    # 2. Product / CNX-mul (Cell 20)
+    m_mul = VQAModelProduct().eval()
+    with torch.no_grad():
+        got = m_mul((img_1536, txt_1024))
+        ref = m_mul.linstack(m_mul.image(img_1536) * m_mul.txt(txt_1024))
+    assert got.shape == (4, 56)
+    assert torch.allclose(got, ref, atol=1e-6)
+
+    # 3. Add (Cell 22)
+    m_add = VQAModelAdd().eval()
+    with torch.no_grad():
+        got = m_add((img_1536, txt_1024))
+        ref = m_add.linstack(m_add.image(img_1536) + m_add.txt(txt_1024))
+    assert got.shape == (4, 56)
+    assert torch.allclose(got, ref, atol=1e-6)
+
+    # 4. Attention (Cell 25)
+    m_attn = VQAModelAttention().eval()
+    with torch.no_grad():
+        got = m_attn((img_2048, txt_1024))
+        img_p = m_attn.image(img_2048)
+        txt_p = m_attn.txt(txt_1024)
+        blk = m_attn.attn[0]
+        ao, _ = blk.multihead_attn(query=txt_p, key=img_p, value=img_p)
+        ao = blk.lnorm(ao + txt_p)
+        ao = blk.lnorm(blk.feed_forward(ao) + ao)
+        ref = m_attn.linstack(ao)
+        got_b1 = m_attn((img_2048[:1], txt_1024[:1]))
+    assert got.shape == (4, 56) and got_b1.shape == (1, 56)
+    assert torch.allclose(got, ref, atol=1e-6)
+
+
+def test_openvqa_mfb_official_forward_equivalence():
+    """Verify vendored MILVLG/openvqa MFB/MFH + CoAtt defaults & exact upstream forward trace."""
+    import torch.nn.functional as F
+    from floodvqa.third_party.openvqa_mfb.net import Net, OpenVQAMFBCfgs
+
+    # Verify upstream OpenVQA default hyperparameters
+    defaults = OpenVQAMFBCfgs()
+    assert defaults.MFB_K == 5
+    assert defaults.MFB_O == 1000
+    assert defaults.LSTM_OUT_SIZE == 1024
+    assert defaults.HIDDEN_SIZE == 512
+    assert defaults.WORD_EMBED_SIZE == 300
+    assert defaults.I_GLIMPSES == 2
+    assert defaults.Q_GLIMPSES == 2
+    assert defaults.DROPOUT_R == pytest.approx(0.1)
+
+    def _mfb_step(mod, img_f, q_f, exp_in=1.0):
+        bs = img_f.shape[0]
+        exp_out = mod.proj_i(img_f) * mod.proj_q(q_f)
+        if not mod.is_first:
+            exp_out = exp_out * exp_in
+        z = mod.pool(exp_out) * mod._MFB__C.MFB_K
+        z = torch.sqrt(F.relu(z)) - torch.sqrt(F.relu(-z))
+        z = F.normalize(z.view(bs, -1)).view(bs, -1, mod._MFB__C.MFB_O)
+        return z, exp_out
+
+    for high_order in (False, True):
+        torch.manual_seed(7)
+        cfg = OpenVQAMFBCfgs(
+            DATASET="floodvqa",
+            HIGH_ORDER=high_order,
+            HIDDEN_SIZE=32,
+            MFB_K=4,
+            MFB_O=16,
+            LSTM_OUT_SIZE=24,
+            WORD_EMBED_SIZE=12,
+            DROPOUT_R=0.1,
+            I_GLIMPSES=2,
+            Q_GLIMPSES=2,
+            FEAT_SIZE={"floodvqa": {"FRCN_FEAT_SIZE": (9, 20)}},
+        )
+        net = Net(cfg, pretrained_emb=None, token_size=30, answer_size=11).eval()
+        img_f = torch.randn(3, 9, 20)
+        q_ix = torch.randint(0, 30, (3, 7))
+
+        with torch.no_grad():
+            got = net(img_f, q_ix)
+            # Manual upstream trace
+            qf, _ = net.lstm(net.embedding(q_ix))
+            q_maps = F.softmax(net.backbone.q_att.mlp(qf), dim=1)
+            q_att = torch.cat([(q_maps[:, :, i : i + 1] * qf).sum(dim=1) for i in range(cfg.Q_GLIMPSES)], dim=1)
+            iz, _ = _mfb_step(net.backbone.i_att.mfb, img_f, q_att.unsqueeze(1))
+            i_maps = F.softmax(net.backbone.i_att.mlp(iz), dim=1)
+            i_att = torch.cat([(i_maps[:, :, i : i + 1] * img_f).sum(dim=1) for i in range(cfg.I_GLIMPSES)], dim=1)
+            if high_order:
+                z1, exp1 = _mfb_step(net.backbone.mfh1, i_att.unsqueeze(1), q_att.unsqueeze(1))
+                z2, _ = _mfb_step(net.backbone.mfh2, i_att.unsqueeze(1), q_att.unsqueeze(1), exp1)
+                z = torch.cat((z1.squeeze(1), z2.squeeze(1)), dim=1)
+            else:
+                z, _ = _mfb_step(net.backbone.mfb, i_att.unsqueeze(1), q_att.unsqueeze(1))
+                z = z.squeeze(1)
+            ref = net.proj(z)
+
+        assert got.shape == (3, 11)
+        assert torch.allclose(got, ref, atol=1e-6)
+
+
+def test_official_baseline_wrappers_end_to_end(tmp_path: Path):
+    """Test Kane2022 and OpenVQA MFB/MFH wrappers offline with tiny stub encoders."""
+    from types import SimpleNamespace
+    from torchvision import transforms
+
+    samples = _build_synthetic_samples(tmp_path)
+    tr_s = [s for s in samples if s.split == "train"]
+    va_s = [s for s in samples if s.split == "val"]
+    te_s = [s for s in samples if s.split == "test"]
+
+    class _StubVecVision(nn.Module):
+        def __init__(self, out_dim=16):
+            super().__init__()
+            self.conv = nn.Conv2d(3, out_dim, kernel_size=3, padding=1)
+            self.num_features = out_dim
+
+        def forward(self, x):
+            return self.conv(x).mean(dim=(-2, -1))
+
+    class _StubSpatialVision(nn.Module):
+        def __init__(self, out_dim=16):
+            super().__init__()
+            self.conv = nn.Conv2d(3, out_dim, kernel_size=3, stride=4, padding=1)
+
+        def forward(self, x):
+            return [self.conv(x)]  # (B, 16, H', W')
+
+    class _StubTok:
+        def __call__(self, texts, padding=True, truncation=True, max_length=64, return_tensors="pt"):
+            ids = torch.stack([torch.tensor([len(t) % 19 + 1, (ord(t[0]) % 19) + 1], dtype=torch.long) for t in texts])
+            return {"input_ids": ids, "attention_mask": torch.ones_like(ids)}
+
+    class _StubTextEnc(nn.Module):
+        def __init__(self, out_dim=12):
+            super().__init__()
+            self.emb = nn.Embedding(32, out_dim)
+
+        def forward(self, input_ids, attention_mask=None):
+            return SimpleNamespace(pooler_output=self.emb(input_ids).mean(dim=1))
+
+    # 1. Kane2022 Official wrapper
+    cfg_k = ExperimentConfig(
+        dataset_name="floodnet",
+        model_name="kane2022_cnx_mul",
+        epochs=2,
+        batch_size=8,
+        eval_batch_size=8,
+        lr=1e-3,
+        device="cpu",
+    )
+    mk = build_model(cfg_k, "cpu")
+    mk.eval_tf = transforms.Compose([transforms.Resize((32, 32)), transforms.ToTensor()])
+    mk.vision_encoder = _StubVecVision(16).eval()
+    for p in mk.vision_encoder.parameters():
+        p.requires_grad = False
+    mk.text_encoder = _StubTextEnc(12).eval()
+    for p in mk.text_encoder.parameters():
+        p.requires_grad = False
+    mk.tokenizer = _StubTok()
+    mk.img_dim = 16
+    mk.txt_dim = 12
+
+    info_k = mk.fit(tr_s, va_s)
+    assert info_k["trained"] is True and info_k["epochs"] == 2
+    ps_k = mk.parameter_summary()
+    assert ps_k["params_total"] > ps_k["params_trainable"] > 0
+    prof_k = mk.profile_single(te_s[0])
+    assert prof_k["total_ms"] >= prof_k["encode_ms"] >= 0.0
+    preds_k = mk.predict(te_s)
+    assert len(preds_k) == len(te_s)
+
+    ckpt_k = tmp_path / "ckpt_kane"
+    mk.save_checkpoint(str(ckpt_k))
+    mk2 = build_model(cfg_k, "cpu")
+    mk2.eval_tf = mk.eval_tf
+    mk2.vision_encoder = mk.vision_encoder
+    mk2.text_encoder = mk.text_encoder
+    mk2.tokenizer = mk.tokenizer
+    mk2.load_checkpoint(str(ckpt_k))
+    preds_k2 = mk2.predict(te_s)
+    assert [p.pred_answer for p in preds_k2] == [p.pred_answer for p in preds_k]
+
+    # 2. OpenVQA MFB & MFH Official wrappers
+    for model_name in ("mfb_coatt_official", "mfh_coatt_official"):
+        cfg_m = ExperimentConfig(
+            dataset_name="floodnet",
+            model_name=model_name,
+            epochs=2,
+            batch_size=8,
+            eval_batch_size=8,
+            lr=1e-3,
+            device="cpu",
+            model_overrides={
+                "hidden_size": 32,
+                "mfb_k": 4,
+                "mfb_o": 16,
+                "lstm_out_size": 24,
+                "word_embed_size": 12,
+            },
+        )
+        mm = build_model(cfg_m, "cpu")
+        mm.eval_tf = transforms.Compose([transforms.Resize((28, 28)), transforms.ToTensor()])
+        mm.vision_encoder = _StubSpatialVision(16).eval()
+        for p in mm.vision_encoder.parameters():
+            p.requires_grad = False
+        mm.feat_shape = (49, 16)
+
+        info_m = mm.fit(tr_s, va_s)
+        assert info_m["trained"] is True and info_m["epochs"] == 2
+        ps_m = mm.parameter_summary()
+        assert ps_m["params_total"] > ps_m["params_trainable"] > 0
+        prof_m = mm.profile_single(te_s[0])
+        assert prof_m["total_ms"] >= prof_m["encode_ms"] >= 0.0
+        preds_m = mm.predict(te_s)
+        assert len(preds_m) == len(te_s)
+
+        ckpt_m = tmp_path / f"ckpt_{model_name}"
+        mm.save_checkpoint(str(ckpt_m))
+        mm2 = build_model(cfg_m, "cpu")
+        mm2.eval_tf = mm.eval_tf
+        mm2.vision_encoder = mm.vision_encoder
+        mm2.load_checkpoint(str(ckpt_m))
+        preds_m2 = mm2.predict(te_s)
+        assert [p.pred_answer for p in preds_m2] == [p.pred_answer for p in preds_m]
 
 
 def test_notebook_json_is_valid():

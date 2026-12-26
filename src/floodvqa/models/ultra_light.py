@@ -324,6 +324,7 @@ class _UltraLightDataset(Dataset):
         tokenizer: SimpleWordTokenizer,
         ans2idx: Dict[str, int],
         teacher_map: Optional[Dict[str, Dict[str, Any]]] = None,
+        image_cache: Optional[Dict[str, Any]] = None,
     ):
         self.samples = samples
         self.transform = transform
@@ -331,13 +332,22 @@ class _UltraLightDataset(Dataset):
         self.ids, self.masks = tokenizer.batch_encode([s.question for s in samples])
         self.slots = [_count_slot(s) for s in samples]
         self.teacher_map = teacher_map or {}
+        self.image_cache = image_cache
 
     def __len__(self) -> int:
         return len(self.samples)
 
     def __getitem__(self, idx: int) -> Dict[str, Any]:
         s = self.samples[idx]
-        img = self.transform(s.load_image())
+        if self.image_cache is not None:
+            key = s.image_path or s.image_id
+            pil_img = self.image_cache.get(key)
+            if pil_img is None:
+                pil_img = s.load_image()
+                self.image_cache[key] = pil_img
+        else:
+            pil_img = s.load_image()
+        img = self.transform(pil_img)
         cls_target = self.ans2idx.get(s.answer, -100) if not s.is_counting else -100
         num_target = float(s.answer_num) if (s.is_counting and s.answer_num is not None) else -1.0
 
@@ -374,6 +384,8 @@ class UltraLightBiLSTMModel(BaseVQAModel):
     def __init__(self, model_name: str, preset: Dict[str, Any], cfg, device: str):
         super().__init__(model_name, preset, cfg, device)
         self.img_size = int(preset.get("img_size", 224))
+        self.cache_images_in_ram = bool(preset.get("cache_images_in_ram", True))
+        self._image_cache: Optional[Dict[str, Any]] = {} if self.cache_images_in_ram else None
         self.use_evidence = bool(preset.get("use_evidence", False))
         self.use_consistency = bool(preset.get("use_consistency", False))
         self.consistency_weight = float(preset.get("consistency_weight", 0.25))
@@ -465,14 +477,27 @@ class UltraLightBiLSTMModel(BaseVQAModel):
                     p.requires_grad = False
         print(f"[{self.model_name}] evidence={self.use_evidence} | consistency={self.use_consistency} | kd_mode={kd_mode}", flush=True)
 
-        tr_ds = _UltraLightDataset(train_samples, build_train_transform(self.img_size), self.tokenizer, self.ans2idx, teacher_map)
+        tr_unique = len({(s.image_path or s.image_id) for s in train_samples})
+        use_cache = self.cache_images_in_ram and tr_unique <= 4000
+        img_cache = (self._image_cache if self._image_cache is not None else {}) if use_cache else None
+        tr_ds = _UltraLightDataset(
+            train_samples,
+            build_train_transform(self.img_size),
+            self.tokenizer,
+            self.ans2idx,
+            teacher_map,
+            image_cache=img_cache,
+        )
         gen = torch.Generator().manual_seed(self.cfg.seed)
+        # Keep num_workers=0 when caching images in RAM: eliminates Python 3.13 Colab
+        # worker-teardown AssertionError spam and avoids per-epoch disk I/O + fork RAM duplication.
+        n_workers = 0 if use_cache else self.cfg.num_workers
         tr_loader = DataLoader(
             tr_ds,
             batch_size=self.cfg.batch_size,
             shuffle=True,
             generator=gen,
-            num_workers=self.cfg.num_workers,
+            num_workers=n_workers,
             pin_memory=(self.device == "cuda"),
         )
 
@@ -570,12 +595,14 @@ class UltraLightBiLSTMModel(BaseVQAModel):
                                     loss = loss + 0.25 * self.kd_weight * F.smooth_l1_loss(out[head_key][sm], tout[head_key][sm].detach(), beta=1.0)
 
                 if loss.requires_grad:
+                    prev_scale = scaler.get_scale() if scaler.is_enabled() else 1.0
                     scaler.scale(loss).backward()
                     scaler.unscale_(optimizer)
                     torch.nn.utils.clip_grad_norm_(self.net.parameters(), self.cfg.max_grad_norm)
                     scaler.step(optimizer)
                     scaler.update()
-                scheduler.step()
+                    if (not scaler.is_enabled()) or (scaler.get_scale() >= prev_scale):
+                        scheduler.step()
                 if ema_teacher is not None:
                     self._update_ema(ema_teacher)
                 running_loss += float(loss.detach().cpu())
@@ -619,7 +646,9 @@ class UltraLightBiLSTMModel(BaseVQAModel):
         assert self.net is not None and self.tokenizer is not None
         self.net.eval()
 
-        ds = _UltraLightDataset(samples, self.eval_tf, self.tokenizer, self.ans2idx)
+        ev_unique = len({(s.image_path or s.image_id) for s in samples})
+        img_cache = self._image_cache if (self._image_cache is not None and ev_unique <= 4000) else None
+        ds = _UltraLightDataset(samples, self.eval_tf, self.tokenizer, self.ans2idx, image_cache=img_cache)
         loader = DataLoader(ds, batch_size=self.cfg.eval_batch_size, shuffle=False, num_workers=0)
         preds: List[Prediction] = []
         offset = 0

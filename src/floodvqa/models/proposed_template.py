@@ -284,12 +284,14 @@ class ProposedEdgeVQAModel(BaseVQAModel):
                         loss = loss + 0.2 * F.binary_cross_entropy_with_logits(out["conf_logit"][cls_valid], is_corr)
 
                 if loss.requires_grad:
+                    prev_scale = scaler.get_scale() if scaler.is_enabled() else 1.0
                     scaler.scale(loss).backward()
                     scaler.unscale_(optimizer)
                     torch.nn.utils.clip_grad_norm_(self.net.parameters(), self.cfg.max_grad_norm)
                     scaler.step(optimizer)
                     scaler.update()
-                scheduler.step()
+                    if (not scaler.is_enabled()) or (scaler.get_scale() >= prev_scale):
+                        scheduler.step()
                 running_loss += float(loss.detach().cpu())
                 n_batches += 1
                 pbar.set_postfix(loss=f"{running_loss / n_batches:.4f}")
