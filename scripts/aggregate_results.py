@@ -20,6 +20,7 @@ def main():
     ap.add_argument("--outputs-dir", default="./outputs", help="Root directory containing experiment sub-folders")
     ap.add_argument("--dataset-filter", default=None, help="Only include runs matching this eval dataset name")
     ap.add_argument("--ref-model", default=None, help="Optional reference model name for paired McNemar & bootstrap tests")
+    ap.add_argument("--ref-exp-name", default=None, help="Optional exact reference exp_name (preferred if multiple runs share model_name)")
     ap.add_argument("--out-dir", default="./outputs/_paper_summary", help="Where to write master tables and plots")
     args = ap.parse_args()
 
@@ -28,8 +29,10 @@ def main():
 
     summaries = []
     for p in sorted(root.rglob("summary.json")):
-        # Avoid mixing individual CV fold files into top-level single-split table
-        if any(part.startswith("fold_") for part in p.parts):
+        # Avoid mixing individual CV fold or multi-seed sub-runs into top-level single-split table
+        if any(part.startswith(("fold_", "seed_")) for part in p.parts):
+            continue
+        if any(part.endswith("__multiseed") for part in p.parts):
             continue
         s = load_json(p)
         s["_run_dir"] = str(p.parent)
@@ -37,6 +40,27 @@ def main():
         if args.dataset_filter and eval_ds != args.dataset_filter:
             continue
         summaries.append(s)
+
+    # Aggregate any multi-seed summaries separately (mean ± std)
+    ms_rows = []
+    for p in sorted(root.rglob("multiseed_summary.json")):
+        ms = load_json(p)
+        agg = ms.get("aggregate", {})
+        ms_rows.append(
+            {
+                "exp_name": ms.get("exp_name"),
+                "seeds": str(ms.get("seeds")),
+                "n_runs": agg.get("n_runs"),
+                "acc_mean": agg.get("overall_accuracy", {}).get("mean"),
+                "acc_std": agg.get("overall_accuracy", {}).get("std"),
+                "rmse_mean": agg.get("counting_rmse", {}).get("mean"),
+                "rmse_std": agg.get("counting_rmse", {}).get("std"),
+                "latency_ms_mean": agg.get("latency_mean_ms", {}).get("mean"),
+            }
+        )
+    if ms_rows:
+        pd.DataFrame(ms_rows).to_csv(out / "multiseed_master.csv", index=False)
+        print(f"Aggregated {len(ms_rows)} multi-seed runs -> {out / 'multiseed_master.csv'}")
 
     # Aggregate any k-fold CV summaries separately
     cv_rows = []
@@ -74,9 +98,18 @@ def main():
     )
     figs = plot_pareto_comparison(summaries, out)
 
-    # Paired statistical significance vs chosen reference model
-    if args.ref_model:
-        ref = next((s for s in summaries if s.get("model_name") == args.ref_model), None)
+    # Paired statistical significance vs chosen reference run/model
+    if args.ref_exp_name or args.ref_model:
+        if args.ref_exp_name:
+            matches = [s for s in summaries if s.get("exp_name") == args.ref_exp_name]
+        else:
+            matches = [s for s in summaries if s.get("model_name") == args.ref_model]
+            if len(matches) > 1:
+                print(
+                    f"[WARNING] Found {len(matches)} runs with model_name='{args.ref_model}'; "
+                    f"using '{matches[-1].get('exp_name')}'. Pass --ref-exp-name for exact selection."
+                )
+        ref = matches[-1] if matches else None
         if ref and (Path(ref["_run_dir"]) / "predictions.jsonl").exists():
             ref_preds = load_jsonl(Path(ref["_run_dir"]) / "predictions.jsonl")
             sig_results = {}

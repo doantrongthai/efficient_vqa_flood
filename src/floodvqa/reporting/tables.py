@@ -44,6 +44,7 @@ def export_run_tables(summary: Dict[str, Any], out_dir: str | Path) -> Dict[str,
         "exp_name": summary.get("exp_name"),
         "dataset": summary.get("dataset_name"),
         "eval_dataset": summary.get("eval_dataset_name") or summary.get("dataset_name"),
+        "eval_split": summary.get("eval_split", "test"),
         "model": summary.get("model_name"),
         "run_mode": summary.get("run_mode"),
         "n_test_qa": m["n_total"],
@@ -167,7 +168,7 @@ def export_run_tables(summary: Dict[str, Any], out_dir: str | Path) -> Dict[str,
         f"- **Dataset (train -> eval)**: `{summary.get('dataset_name')}` → `{summary.get('eval_dataset_name') or summary.get('dataset_name')}`",
         f"- **Model**: `{summary.get('model_name')}` (`{summary.get('run_mode')}`)",
         f"- **Resolution / Note**: {summary.get('dataset_meta', {}).get('resolution_note', '')}",
-        f"- **Test Samples**: {m['n_total']} QA pairs across {m['n_unique_images']} images",
+        f"- **Eval Split ({summary.get('eval_split', 'test')})**: {m['n_total']} QA pairs across {m['n_unique_images']} images",
         f"- **Hardware**: `{summary.get('hardware', {}).get('gpu_name') or 'CPU'}` | PyTorch `{summary.get('hardware', {}).get('torch')}` | AMP `{summary.get('hardware', {}).get('amp_recommended')}`",
         "",
         "## Headline Metrics",
@@ -235,20 +236,22 @@ def export_master_comparison(
     p_csv = out / "master_comparison.csv"
     df.to_csv(p_csv, index=False)
 
-    # Identify best values per column for bolding in LaTeX
+    # Identify best values per column across real (non-sanity) models for bolding in LaTeX
     higher_is_better = {"overall_acc", "f1_macro", "cnt_exact_acc", "cnt_within_1_acc", "consistency"}
     lower_is_better = {"params_m", "latency_ms", "cnt_rmse", "cnt_mae", "ece", "aurc"}
+    rank_df = df[df["model"] != "majority_class"] if (df["model"] != "majority_class").any() else df
     best: Dict[str, float] = {}
     for col in higher_is_better | lower_is_better:
-        if col in df.columns and df[col].notna().any():
-            best[col] = float(df[col].max() if col in higher_is_better else df[col].min())
+        if col in rank_df.columns and rank_df[col].notna().any():
+            best[col] = float(rank_df[col].max() if col in higher_is_better else rank_df[col].min())
 
     def _cell(row, col, pct=False, digits=2):
         val = row.get(col)
         if val is None or pd.isna(val):
             return "--"
         s = _fmt_pct(float(val), digits) if pct else _fmt_num(float(val), digits)
-        if col in best and abs(float(val) - best[col]) < 1e-9:
+        is_sanity = row.get("model") == "majority_class" and (df["model"] != "majority_class").any()
+        if (not is_sanity) and col in best and abs(float(val) - best[col]) < 1e-9:
             return f"\\textbf{{{s}}}"
         return s
 

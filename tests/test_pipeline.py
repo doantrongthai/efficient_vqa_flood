@@ -428,8 +428,33 @@ def test_ultra_light_bilstm_end_to_end_and_kd(tmp_path: Path):
     )
     s_ema = run_experiment(cfg_ema)
     assert s_ema["train_info"]["kd_mode"] == "ema_self_kd"
+    assert s_ema["train_info"]["count_clamp_enabled"] is True
     assert s_ema["efficiency"]["params_total_m"] < 5.0
     assert s_ema["metrics"]["consistency"]["rule_flooded_le_total_rate"] == 1.0
+
+    # 3b. Verify use_count_clamp=False ablation toggle works cleanly
+    cfg_noclamp = ExperimentConfig(
+        dataset_name="aifloodsense",
+        model_name="mobilenetv3_bilstm_evkd",
+        run_mode="train_and_eval",
+        exp_name="evkd_noclamp_test",
+        local_dataset_dir=str(aifs_dir),
+        output_root=str(tmp_path / "out_ul"),
+        data_root=str(tmp_path / "data_ul"),
+        epochs=1,
+        batch_size=8,
+        eval_batch_size=8,
+        bootstrap_iters=20,
+        profile_warmup=1,
+        profile_iters=1,
+        save_plots=False,
+        save_env_freeze=False,
+        device="cpu",
+        model_overrides={"vision_type": "tiny_cnn", "pretrained": False, "use_count_clamp": False},
+    )
+    s_nc = run_experiment(cfg_noclamp)
+    assert s_nc["train_info"]["count_clamp_enabled"] is False
+    assert s_nc["eval_split"] == "test"
 
     # 4. Evidence + Consistency + External Teacher KD (using teacher predictions.jsonl)
     cfg_kd = ExperimentConfig(
@@ -452,7 +477,7 @@ def test_ultra_light_bilstm_end_to_end_and_kd(tmp_path: Path):
         model_overrides={"vision_type": "tiny_cnn", "pretrained": False, "teacher_preds_path": teacher_preds},
     )
     s_kd = run_experiment(cfg_kd)
-    assert s_kd["train_info"]["kd_mode"] == "external_teacher"
+    assert s_kd["train_info"]["kd_mode"] == "external_teacher_hard_label"
 
 
 def test_kane2022_official_forward_equivalence():
@@ -702,6 +727,147 @@ def test_official_baseline_wrappers_end_to_end(tmp_path: Path):
         mm2.load_checkpoint(str(ckpt_m))
         preds_m2 = mm2.predict(te_s)
         assert [p.pred_answer for p in preds_m2] == [p.pred_answer for p in preds_m]
+
+
+def test_audit_fixes_regression(tmp_path: Path):
+    """Regression tests covering every red/yellow A*/Q1 audit fix."""
+    import subprocess
+    from types import SimpleNamespace
+    from floodvqa.models.fusion_baseline import _count_torch_params
+    from floodvqa.models.hf_vlm import ViLTModel
+    from floodvqa.eval.profiler import profile_model_efficiency
+
+    # 1. 4-bit packed parameter counting (uint8 holding 2x 4-bit weights)
+    class _Fake4BitModule(nn.Module):
+        def __init__(self):
+            super().__init__()
+            packed = torch.zeros(4096, dtype=torch.uint8)
+            p = nn.Parameter(packed, requires_grad=False)
+            p.quant_state = SimpleNamespace(shape=(64, 128))  # 8192 logical params in 4096 bytes
+            self.qweight = p
+            self.lora = nn.Linear(8, 4, bias=False)  # 32 trainable logical params
+
+    pinfo = _count_torch_params(_Fake4BitModule())
+    assert pinfo["quantized_4bit_detected"] is True
+    assert pinfo["params_total"] == 8192 + 32
+    assert pinfo["params_trainable"] == 32
+    assert pinfo["est_size_mb"] == round((4096 + 32 * 4) / (1024**2), 2)
+
+    # 2. Profiler skips FlopCounterMode when 4-bit quantization is detected
+    class _Fake4BitModel:
+        device = "cpu"
+        def parameter_summary(self):
+            return pinfo
+        def profile_single(self, sample):
+            return {"io_ms": 1.0, "preprocess_ms": 2.0, "encode_ms": 3.0, "head_or_decode_ms": 4.0, "total_ms": 9.0}
+        def get_torch_module(self):
+            return _Fake4BitModule()
+
+    dummy_s = _build_synthetic_samples(tmp_path)[:2]
+    prof = profile_model_efficiency(_Fake4BitModel(), dummy_s, warmup=1, iters=2)
+    assert prof["io_ms_mean"] == 1.0
+    assert prof["gflops"] is None
+    assert prof["gflops_note"] == "skipped_quantized_4bit_nf4"
+
+    # 3. Image-clustered paired bootstrap test
+    pa = [make_prediction(s, s.answer, pred_num_override=s.answer_num).to_dict() for s in dummy_s]
+    pb = [make_prediction(s, "wrong", pred_num_override=99.0 if s.is_counting else None).to_dict() for s in dummy_s]
+    pboot = paired_bootstrap_test(pa, pb, n_iters=100, seed=42, cluster_by_image=True)
+    assert pboot["cluster_by_image"] is True
+    assert pboot["diff_a_minus_b"] == 1.0
+
+    # 4. Consistency checks ALL is_flooded questions (even when "mostly" appears first)
+    s_mostly = VQASample(
+        sample_id="c1", dataset="fn", split="test", image_id="dup.jpg",
+        question="Is the image flooded?", answer="no", raw_answer="no",
+        category="yes_no", shared_task="is_flooded",
+        meta={"original_question": "Is the area mostly flooded?"},
+    )
+    s_strict = VQASample(
+        sample_id="c2", dataset="fn", split="test", image_id="dup.jpg",
+        question="Is the image flooded?", answer="no", raw_answer="no",
+        category="yes_no", shared_task="is_flooded",
+        meta={"original_question": "Is the image flooded?"},
+    )
+    s_fld = VQASample(
+        sample_id="c3", dataset="fn", split="test", image_id="dup.jpg",
+        question="How many buildings are flooded?", answer="2", raw_answer="2",
+        category="complex_counting", shared_task="flooded_buildings", is_counting=True, answer_num=2.0,
+    )
+    cons = compute_consistency_metrics([
+        make_prediction(s_mostly, "no"),
+        make_prediction(s_strict, "no"),
+        make_prediction(s_fld, "2", pred_num_override=2.0),
+    ])
+    assert cons["rule_no_flood_zero_bldg_checked"] == 1
+    assert cons["rule_no_flood_zero_bldg_rate"] == 0.0
+
+    # 5. Pure counting categories report None for sparse-integer macro F1/Pr/Rec
+    all_m = compute_all_metrics([make_prediction(s_fld, "2", pred_num_override=2.0)])
+    assert all_m["per_category"]["complex_counting"]["f1_macro"] is None
+    assert all_m["per_category"]["complex_counting"]["precision_macro"] is None
+
+    # 6. ViLT head adaptation keeps ALL target classes and warm-starts overlapping rows
+    cfg_v = ExperimentConfig(dataset_name="floodnet", model_name="vilt_b32", device="cpu")
+    vm = ViLTModel("vilt_b32", {"img_size": 224, "hf_model_id": "dummy"}, cfg_v, "cpu")
+    old_lin = nn.Linear(8, 2)
+    with torch.no_grad():
+        old_lin.weight[0].fill_(1.25)
+        old_lin.bias[0] = 0.5
+    vm.model = SimpleNamespace(
+        classifier=nn.Sequential(nn.Linear(8, 8), nn.GELU(), old_lin),
+        config=SimpleNamespace(num_labels=2, id2label={0: "yes", 1: "no"}),
+    )
+    vm.id2label = {0: "yes", 1: "no"}
+    tr_v = [
+        VQASample("1", "fn", "train", "i1", "q", "moderate", "moderate", "density_estimation"),
+        VQASample("2", "fn", "train", "i1", "q", "yes", "yes", "yes_no"),
+        VQASample("3", "fn", "train", "i1", "q", "flooded, non flooded", "flooded, non flooded", "building_condition"),
+    ]
+    n_cls = vm._adapt_classifier_head(tr_v)
+    assert n_cls == 3
+    assert vm.model.classifier[-1].out_features == 3
+    yes_idx = vm.model.config.label2id["yes"]
+    assert torch.allclose(vm.model.classifier[-1].weight[yes_idx], torch.full((8,), 1.25))
+
+    # 7. master_comparison.tex excludes majority_class from stealing bold best params/latency
+    s_maj = {
+        "exp_name": "maj", "dataset_name": "floodnet", "model_name": "majority_class", "run_mode": "zero_shot",
+        "metrics": {"overall_accuracy": 0.4, "non_counting": {"f1_macro": 0.3}, "counting": {"exact_acc": 0.1, "within_1_acc": 0.2, "rmse": 5.0, "mae": 4.0}, "consistency": {"overall_consistency_rate": 1.0}, "calibration": {"ece": 0.1, "aurc": 0.5}},
+        "efficiency": {"params_total_m": 0.0, "latency_mean_ms": 0.01},
+    }
+    s_real = {
+        "exp_name": "real", "dataset_name": "floodnet", "model_name": "mobilenetv3_bilstm", "run_mode": "train_and_eval",
+        "metrics": {"overall_accuracy": 0.85, "non_counting": {"f1_macro": 0.8}, "counting": {"exact_acc": 0.35, "within_1_acc": 0.6, "rmse": 2.0, "mae": 1.5}, "consistency": {"overall_consistency_rate": 0.99}, "calibration": {"ece": 0.05, "aurc": 0.1}},
+        "efficiency": {"params_total_m": 1.95, "latency_mean_ms": 3.5},
+    }
+    master_out = export_master_comparison([s_maj, s_real], tmp_path / "master_fix")
+    tex = master_out["master_tex"].read_text(encoding="utf-8")
+    maj_line = next(ln for ln in tex.splitlines() if "majority\\_class" in ln)
+    real_line = next(ln for ln in tex.splitlines() if "mobilenetv3\\_bilstm" in ln)
+    assert "\\textbf{0.00}" not in maj_line
+    assert "\\textbf{1.95}" in real_line
+    assert "\\textbf{3.5}" in real_line
+
+    # 8. aggregate_results.py skips seed_* inside *__multiseed and writes multiseed_master.csv
+    agg_root = tmp_path / "agg_root"
+    (agg_root / "run_a").mkdir(parents=True)
+    (agg_root / "run_a" / "summary.json").write_text(json.dumps(s_real), encoding="utf-8")
+    ms_dir = agg_root / "run_ms__multiseed"
+    (ms_dir / "seed_1").mkdir(parents=True)
+    (ms_dir / "seed_1" / "summary.json").write_text(json.dumps({**s_real, "exp_name": "seed_1"}), encoding="utf-8")
+    (ms_dir / "multiseed_summary.json").write_text(
+        json.dumps({"exp_name": "run_ms__multiseed", "seeds": [1, 2], "aggregate": aggregate_seed_summaries([s_real, s_real])}),
+        encoding="utf-8",
+    )
+    agg_out = tmp_path / "agg_out"
+    subprocess.check_call([
+        sys.executable, str(REPO_ROOT / "scripts" / "aggregate_results.py"),
+        "--outputs-dir", str(agg_root), "--out-dir", str(agg_out),
+    ])
+    master_df = pd.read_csv(agg_out / "master_comparison.csv")
+    assert list(master_df["exp_name"]) == ["real"]
+    assert (agg_out / "multiseed_master.csv").exists()
 
 
 def test_notebook_json_is_valid():

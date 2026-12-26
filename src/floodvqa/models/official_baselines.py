@@ -31,6 +31,7 @@ from tqdm.auto import tqdm
 
 from floodvqa.data.transforms import build_eval_transform
 from floodvqa.models.base import BaseVQAModel, Prediction, make_prediction, register_model
+from floodvqa.models.fusion_baseline import _logical_param_count
 from floodvqa.models.ultra_light import SimpleWordTokenizer
 from floodvqa.schema import VQASample
 from floodvqa.third_party.kane2022_floodnet_vqa import (
@@ -52,9 +53,9 @@ def _sum_module_params(modules: List[Optional[nn.Module]]) -> Dict[str, Any]:
         if mod is None:
             continue
         for p in mod.parameters():
-            n = p.numel()
+            n = _logical_param_count(p)
             total += n
-            size_bytes += n * p.element_size()
+            size_bytes += p.numel() * p.element_size()
             if p.requires_grad:
                 trainable += n
     return {
@@ -372,8 +373,10 @@ class Kane2022OfficialModel(BaseVQAModel):
         assert self.head is not None and self.eval_tf is not None and self.tokenizer is not None
         self.head.eval()
 
+        t_io0 = time.perf_counter()
+        pil_img = sample.load_image()
         t0 = time.perf_counter()
-        pv = self.eval_tf(sample.load_image()).unsqueeze(0).to(self.device)
+        pv = self.eval_tf(pil_img).unsqueeze(0).to(self.device)
         enc = self.tokenizer([sample.question], return_tensors="pt", truncation=True, max_length=64)
         enc = {k: v.to(self.device) for k, v in enc.items()}
         _sync_device(self.device)
@@ -392,6 +395,7 @@ class Kane2022OfficialModel(BaseVQAModel):
         t3 = time.perf_counter()
 
         return {
+            "io_ms": (t0 - t_io0) * 1000.0,
             "preprocess_ms": (t1 - t0) * 1000.0,
             "encode_ms": (t2 - t1) * 1000.0,
             "head_or_decode_ms": (t3 - t2) * 1000.0,
@@ -690,8 +694,10 @@ class OpenVQAMFBOfficialModel(BaseVQAModel):
         assert self.net is not None and self.eval_tf is not None and self.tokenizer is not None
         self.net.eval()
 
+        t_io0 = time.perf_counter()
+        pil_img = sample.load_image()
         t0 = time.perf_counter()
-        pv = self.eval_tf(sample.load_image()).unsqueeze(0).to(self.device)
+        pv = self.eval_tf(pil_img).unsqueeze(0).to(self.device)
         q_ix, _ = self.tokenizer.batch_encode([sample.question])
         q_ix = q_ix.to(self.device)
         _sync_device(self.device)
@@ -706,6 +712,7 @@ class OpenVQAMFBOfficialModel(BaseVQAModel):
         t3 = time.perf_counter()
 
         return {
+            "io_ms": (t0 - t_io0) * 1000.0,
             "preprocess_ms": (t1 - t0) * 1000.0,
             "encode_ms": (t2 - t1) * 1000.0,
             "head_or_decode_ms": (t3 - t2) * 1000.0,

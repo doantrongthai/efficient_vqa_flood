@@ -81,8 +81,14 @@ def _run_single_split(
     elif cfg.run_mode == "zero_shot" and model.preset.get("backend") == "majority":
         train_info = model.fit(train_samples, val_samples)
 
-    eval_split = test_samples if test_samples else val_samples
-    if not eval_split:
+    if test_samples:
+        eval_split = test_samples
+        eval_split_name = "test"
+    elif val_samples:
+        eval_split = val_samples
+        eval_split_name = "val"
+        print(f"[WARNING] `test` split is empty; falling back to `val` split ({len(val_samples)} QA).", flush=True)
+    else:
         raise RuntimeError(
             "Evaluation split is empty! Check dataset annotations. "
             "Use DATASET_NAME='floodnet' (auto-download) or official FloodNet-VQA V2.0 via LOCAL_DATASET_DIR."
@@ -117,6 +123,7 @@ def _run_single_split(
         "exp_name": out_dir.name,
         "dataset_name": cfg.dataset_name,
         "eval_dataset_name": cfg.eval_dataset_name or cfg.dataset_name,
+        "eval_split": eval_split_name,
         "model_name": cfg.model_name,
         "run_mode": cfg.run_mode,
         "seed": cfg.seed,

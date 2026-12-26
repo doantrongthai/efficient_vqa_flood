@@ -157,6 +157,7 @@ class ProposedEdgeVQAModel(BaseVQAModel):
         super().__init__(model_name, preset, cfg, device)
         self.img_size = int(preset.get("img_size", 224))
         self.consistency_weight = float(preset.get("consistency_weight", 0.2))
+        self.use_count_clamp = bool(preset.get("use_count_clamp", True))
         self.tokenizer = None
         self.net: Optional[ProposedEdgeVQANet] = None
         self.eval_tf = None
@@ -269,19 +270,24 @@ class ProposedEdgeVQAModel(BaseVQAModel):
                         if sm.any():
                             loss = loss + 0.5 * F.smooth_l1_loss(out[head_key][sm], num_t[sm], beta=1.0)
 
-                    # Physical logic consistency: flooded + non_flooded <= total
+                    # Physical logic consistency: flooded <= total and non_flooded <= total
                     consistency_penalty = (
                         F.relu(out["pred_flooded"] - out["pred_total"]).mean()
                         + F.relu(out["pred_non_flooded"] - out["pred_total"]).mean()
                     )
                     loss = loss + self.consistency_weight * consistency_penalty
 
-                    # Calibrated confidence head supervision on non-counting items
+                    # Calibrated confidence head supervision on both non-counting & counting items
                     cls_valid = cls_t != -100
                     if cls_valid.any():
                         pred_idx = out["logits"].detach().argmax(dim=-1)
                         is_corr = (pred_idx[cls_valid] == cls_t[cls_valid]).float()
                         loss = loss + 0.2 * F.binary_cross_entropy_with_logits(out["conf_logit"][cls_valid], is_corr)
+                    for slot_id, head_key in ((0, "pred_total"), (1, "pred_flooded"), (2, "pred_non_flooded")):
+                        sm = cnt_valid & (c_slot == slot_id)
+                        if sm.any():
+                            is_corr_cnt = (out[head_key][sm].detach().round() == num_t[sm].round()).float()
+                            loss = loss + 0.1 * F.binary_cross_entropy_with_logits(out["conf_logit"][sm], is_corr_cnt)
 
                 if loss.requires_grad:
                     prev_scale = scaler.get_scale() if scaler.is_enabled() else 1.0
@@ -343,8 +349,12 @@ class ProposedEdgeVQAModel(BaseVQAModel):
                 conf_cls, idx_cls = probs.max(dim=-1)
                 conf_learned = torch.sigmoid(out["conf_logit"].float())
                 pred_tot = out["pred_total"].float()
-                pred_fld = torch.minimum(out["pred_flooded"].float(), pred_tot)  # consistent projection
-                pred_nf = torch.minimum(out["pred_non_flooded"].float(), pred_tot)
+                if self.use_count_clamp:
+                    pred_fld = torch.minimum(out["pred_flooded"].float(), pred_tot)
+                    pred_nf = torch.minimum(out["pred_non_flooded"].float(), pred_tot)
+                else:
+                    pred_fld = out["pred_flooded"].float()
+                    pred_nf = out["pred_non_flooded"].float()
             batch_ms = ((time.perf_counter() - t0) * 1000.0) / max(1, len(pv))
 
             for i in range(len(pv)):

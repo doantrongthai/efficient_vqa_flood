@@ -388,6 +388,7 @@ class UltraLightBiLSTMModel(BaseVQAModel):
         self._image_cache: Optional[Dict[str, Any]] = {} if self.cache_images_in_ram else None
         self.use_evidence = bool(preset.get("use_evidence", False))
         self.use_consistency = bool(preset.get("use_consistency", False))
+        self.use_count_clamp = bool(preset.get("use_count_clamp", self.use_consistency))
         self.consistency_weight = float(preset.get("consistency_weight", 0.25))
         self.use_kd = bool(preset.get("use_kd", False))
         self.kd_weight = float(preset.get("kd_weight", 0.3))
@@ -469,7 +470,7 @@ class UltraLightBiLSTMModel(BaseVQAModel):
         ema_teacher: Optional[nn.Module] = None
         if self.use_kd:
             if teacher_map:
-                kd_mode = "external_teacher"
+                kd_mode = "external_teacher_hard_label"
             else:
                 kd_mode = "ema_self_kd"
                 ema_teacher = copy.deepcopy(self.net).eval()
@@ -563,13 +564,20 @@ class UltraLightBiLSTMModel(BaseVQAModel):
                         )
                         loss = loss + self.consistency_weight * cons_pen
 
-                    if self.use_evidence and cls_valid.any():
-                        pred_idx = out["logits"].detach().argmax(dim=-1)
-                        is_corr = (pred_idx[cls_valid] == cls_t[cls_valid]).float()
-                        loss = loss + 0.2 * F.binary_cross_entropy_with_logits(out["conf_logit"][cls_valid], is_corr)
+                    if self.use_evidence:
+                        if cls_valid.any():
+                            pred_idx = out["logits"].detach().argmax(dim=-1)
+                            is_corr = (pred_idx[cls_valid] == cls_t[cls_valid]).float()
+                            loss = loss + 0.2 * F.binary_cross_entropy_with_logits(out["conf_logit"][cls_valid], is_corr)
+                        # Also supervise confidence head on counting samples so ECE/AURC blending is trained!
+                        for slot_id, head_key in ((0, "pred_total"), (1, "pred_flooded"), (2, "pred_non_flooded")):
+                            sm = cnt_valid & (c_slot == slot_id)
+                            if sm.any():
+                                is_corr_cnt = (out[head_key][sm].detach().round() == num_t[sm].round()).float()
+                                loss = loss + 0.1 * F.binary_cross_entropy_with_logits(out["conf_logit"][sm], is_corr_cnt)
 
-                    # Knowledge Distillation (external teacher predictions OR EMA self-KD)
-                    if kd_mode == "external_teacher":
+                    # Knowledge Distillation (external teacher hard pseudo-labels OR EMA self-KD soft KL)
+                    if kd_mode == "external_teacher_hard_label":
                         tk_cls = t_cls != -100
                         if tk_cls.any():
                             ce_t = F.cross_entropy(out["logits"][tk_cls], t_cls[tk_cls], reduction="none")
@@ -632,6 +640,7 @@ class UltraLightBiLSTMModel(BaseVQAModel):
             "epochs": self.cfg.epochs,
             "best_val_acc": best_score,
             "kd_mode": kd_mode,
+            "count_clamp_enabled": bool(self.use_consistency and self.use_count_clamp),
             "vocab_size": len(self.tokenizer),
             "history": history,
         }
@@ -665,7 +674,7 @@ class UltraLightBiLSTMModel(BaseVQAModel):
                 conf_cls, idx_cls = probs.max(dim=-1)
                 conf_learned = torch.sigmoid(out["conf_logit"].float())
                 pred_tot = out["pred_total"].float()
-                if self.use_consistency:
+                if self.use_consistency and self.use_count_clamp:
                     pred_fld = torch.minimum(out["pred_flooded"].float(), pred_tot)
                     pred_nf = torch.minimum(out["pred_non_flooded"].float(), pred_tot)
                 else:
@@ -702,8 +711,10 @@ class UltraLightBiLSTMModel(BaseVQAModel):
             if self.device == "cuda":
                 torch.cuda.synchronize()
 
+        t_io0 = time.perf_counter()
+        pil_img = sample.load_image()
         t0 = time.perf_counter()
-        pv = self.eval_tf(sample.load_image()).unsqueeze(0).to(self.device)
+        pv = self.eval_tf(pil_img).unsqueeze(0).to(self.device)
         ids, mask = self.tokenizer.batch_encode([sample.question])
         ids = ids.to(self.device)
         mask = mask.to(self.device)
@@ -722,6 +733,7 @@ class UltraLightBiLSTMModel(BaseVQAModel):
         t3 = time.perf_counter()
 
         return {
+            "io_ms": (t0 - t_io0) * 1000.0,
             "preprocess_ms": (t1 - t0) * 1000.0,
             "encode_ms": (t2 - t1) * 1000.0,
             "head_or_decode_ms": (t3 - t2) * 1000.0,

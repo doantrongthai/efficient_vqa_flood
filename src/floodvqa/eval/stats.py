@@ -95,8 +95,13 @@ def paired_bootstrap_test(
     preds_b: List[Dict[str, Any]],
     n_iters: int = 2000,
     seed: int = 42,
+    cluster_by_image: bool = True,
 ) -> Dict[str, Any]:
-    """Two-sided paired bootstrap test on accuracy difference (A - B)."""
+    """Two-sided paired bootstrap test on accuracy difference (A - B).
+
+    Defaults to `cluster_by_image=True` to account for correlated QA pairs on the same image
+    (matching `bootstrap_ci`).
+    """
     al_a, al_b = _align_predictions(preds_a, preds_b)
     ca = np.asarray([1.0 if r["correct"] else 0.0 for r in al_a], dtype=np.float64)
     cb = np.asarray([1.0 if r["correct"] else 0.0 for r in al_b], dtype=np.float64)
@@ -105,9 +110,24 @@ def paired_bootstrap_test(
     rng = np.random.default_rng(seed)
     n = len(diff)
     boots = np.empty(n_iters, dtype=np.float64)
-    for i in range(n_iters):
-        idxs = rng.integers(0, n, size=n)
-        boots[i] = float(np.mean(diff[idxs]))
+
+    if cluster_by_image and all("image_id" in r for r in al_a):
+        groups: Dict[str, List[int]] = defaultdict(list)
+        for idx, r in enumerate(al_a):
+            groups[str(r["image_id"])].append(idx)
+        grp_sums = np.asarray([float(np.sum(diff[idxs])) for idxs in groups.values()], dtype=np.float64)
+        grp_cnts = np.asarray([len(idxs) for idxs in groups.values()], dtype=np.float64)
+        k = len(grp_sums)
+        for i in range(n_iters):
+            sel = rng.integers(0, k, size=k)
+            boots[i] = float(np.sum(grp_sums[sel]) / max(1.0, float(np.sum(grp_cnts[sel]))))
+        used_cluster = True
+    else:
+        for i in range(n_iters):
+            idxs = rng.integers(0, n, size=n)
+            boots[i] = float(np.mean(diff[idxs]))
+        used_cluster = False
+
     # Two-sided p-value centered under null H0: mean=0
     centered = boots - obs
     p_val = float(np.mean(np.abs(centered) >= abs(obs)))
@@ -120,6 +140,7 @@ def paired_bootstrap_test(
         "ci_high": round(float(np.quantile(boots, 0.975)), 6),
         "p_value": round(p_val, 8),
         "significant_0_05": bool(p_val < 0.05),
+        "cluster_by_image": used_cluster,
     }
 
 

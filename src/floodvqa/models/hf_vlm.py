@@ -66,7 +66,9 @@ class ViLTModel(BaseVQAModel):
         self.processor = None
         self.model = None
         self.img_size = int(preset.get("img_size", 224))
+        self.adapt_head_to_vocab = bool(preset.get("adapt_head_to_vocab", True))
         self.id2label: Dict[int, str] = {}
+        self._logged_input_shape = False
 
     def _ensure_loaded(self):
         if self.model is not None:
@@ -75,24 +77,62 @@ class ViLTModel(BaseVQAModel):
 
         mid = self.preset["hf_model_id"]
         self.processor = ViltProcessor.from_pretrained(mid)
-        if hasattr(self.processor, "image_processor"):
+        if hasattr(self.processor, "image_processor") and hasattr(self.processor.image_processor, "do_resize"):
             self.processor.image_processor.do_resize = False
         self.model = ViltForQuestionAnswering.from_pretrained(mid).to(self.device)
         self.id2label = {int(k): str(v) for k, v in self.model.config.id2label.items()}
 
+    def _adapt_classifier_head(self, train_samples: List[VQASample]) -> int:
+        """Replace ViLT's final linear layer with target-dataset vocab (warm-starting overlapping VQA-v2 rows)."""
+        assert self.model is not None
+        vocab = sorted({s.answer for s in train_samples})
+        if not vocab:
+            vocab = ["yes", "no"]
+        old_label2id = {v.lower(): k for k, v in self.id2label.items()}
+        old_head = self.model.classifier[-1]
+        in_features = int(old_head.in_features)
+        new_head = torch.nn.Linear(in_features, len(vocab)).to(self.device)
+        copied = 0
+        with torch.no_grad():
+            for new_idx, ans in enumerate(vocab):
+                old_idx = old_label2id.get(ans.lower())
+                if old_idx is not None and old_idx < old_head.out_features:
+                    new_head.weight[new_idx].copy_(old_head.weight[old_idx])
+                    if old_head.bias is not None and new_head.bias is not None:
+                        new_head.bias[new_idx].copy_(old_head.bias[old_idx])
+                    copied += 1
+        self.model.classifier[-1] = new_head
+        self.id2label = {i: a for i, a in enumerate(vocab)}
+        self.model.config.num_labels = len(vocab)
+        self.model.config.id2label = dict(self.id2label)
+        self.model.config.label2id = {a: i for i, a in self.id2label.items()}
+        print(
+            f"[ViLT] Adapted classifier head to {len(vocab)} target answers "
+            f"(warm-started {copied} overlapping VQA-v2 rows; ZERO train samples dropped).",
+            flush=True,
+        )
+        return len(vocab)
+
     def fit(self, train_samples: List[VQASample], val_samples: List[VQASample]) -> Dict[str, Any]:
         self._ensure_loaded()
         assert self.model is not None and self.processor is not None
-        label2id = {v.lower(): k for k, v in self.id2label.items()}
 
-        # Build soft label targets aligned with ViLT's 3129-class head
-        trainable = [s for s in train_samples if s.answer.lower() in label2id]
-        skipped = len(train_samples) - len(trainable)
-        if skipped:
-            print(f"[ViLT] Fine-tuning on {len(trainable)}/{len(train_samples)} samples ({skipped} answers outside ViLT vocab).")
+        if self.adapt_head_to_vocab:
+            self._adapt_classifier_head(train_samples)
+            trainable = list(train_samples)
+            use_ce = True
+        else:
+            label2id = {v.lower(): k for k, v in self.id2label.items()}
+            trainable = [s for s in train_samples if s.answer.lower() in label2id]
+            skipped = len(train_samples) - len(trainable)
+            if skipped:
+                print(f"[ViLT] Fine-tuning on {len(trainable)}/{len(train_samples)} samples ({skipped} answers outside ViLT vocab).", flush=True)
+            use_ce = False
+
         if not trainable:
             return {"trained": False, "epochs": 0, "history": []}
 
+        label2id = {v.lower(): k for k, v in self.id2label.items()}
         optimizer = torch.optim.AdamW(self.model.parameters(), lr=min(self.cfg.lr, 5e-5), weight_decay=self.cfg.weight_decay)
         bs = max(2, min(self.cfg.batch_size, 16))
         history: List[Dict[str, Any]] = []
@@ -113,15 +153,23 @@ class ViLTModel(BaseVQAModel):
                 imgs = [_resize_to_target(s.load_image(), self.img_size) for s in batch_s]
                 qs = [s.question for s in batch_s]
                 enc = self.processor(imgs, qs, return_tensors="pt", padding=True, truncation=True).to(self.device)
-                targets = torch.zeros((len(batch_s), len(self.id2label)), device=self.device)
-                for bi, s in enumerate(batch_s):
-                    targets[bi, label2id[s.answer.lower()]] = 1.0
+                if not self._logged_input_shape and "pixel_values" in enc:
+                    print(f"[{self.model_name}] Verified runtime pixel_values shape: {tuple(enc['pixel_values'].shape)}", flush=True)
+                    self._logged_input_shape = True
                 optimizer.zero_grad(set_to_none=True)
-                out = self.model(**enc, labels=targets)
-                out.loss.backward()
+                if use_ce:
+                    logits = self.model(**enc).logits
+                    target_idx = torch.tensor([label2id[s.answer.lower()] for s in batch_s], dtype=torch.long, device=self.device)
+                    loss = F.cross_entropy(logits, target_idx)
+                else:
+                    targets = torch.zeros((len(batch_s), len(self.id2label)), device=self.device)
+                    for bi, s in enumerate(batch_s):
+                        targets[bi, label2id[s.answer.lower()]] = 1.0
+                    loss = self.model(**enc, labels=targets).loss
+                loss.backward()
                 torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.cfg.max_grad_norm)
                 optimizer.step()
-                total_loss += float(out.loss.detach().cpu())
+                total_loss += float(loss.detach().cpu())
                 steps += 1
                 pbar.set_postfix(loss=f"{total_loss / steps:.4f}")
             ep_info: Dict[str, Any] = {"epoch": ep, "train_loss": round(total_loss / max(1, steps), 5)}
@@ -148,8 +196,13 @@ class ViLTModel(BaseVQAModel):
         preds: List[Prediction] = []
         it = tqdm(samples, desc=f"[{self.model_name}] Eval", leave=False) if len(samples) >= 8 else samples
         for s in it:
+            t_io0 = time.perf_counter()
+            img = _resize_to_target(s.load_image(), self.img_size)
             t0 = time.perf_counter()
-            enc = self.processor(_resize_to_target(s.load_image(), self.img_size), s.question, return_tensors="pt", truncation=True).to(self.device)
+            enc = self.processor(img, s.question, return_tensors="pt", truncation=True).to(self.device)
+            if not self._logged_input_shape and "pixel_values" in enc:
+                print(f"[{self.model_name}] Verified runtime pixel_values shape: {tuple(enc['pixel_values'].shape)}", flush=True)
+                self._logged_input_shape = True
             t1 = time.perf_counter()
             logits = self.model(**enc).logits
             probs = F.softmax(logits[0].float(), dim=-1)
@@ -188,13 +241,20 @@ class ViLTModel(BaseVQAModel):
     def load_checkpoint(self, ckpt_dir: str) -> None:
         from pathlib import Path
         from peft import PeftModel
+        from transformers import ViltForQuestionAnswering, ViltProcessor
 
-        self._ensure_loaded()
         p = Path(ckpt_dir)
         if (p / "adapter_config.json").exists():
+            self._ensure_loaded()
             self.model = PeftModel.from_pretrained(self.model, str(p))
+        elif (p / "config.json").exists():
+            self.processor = ViltProcessor.from_pretrained(str(p))
+            if hasattr(self.processor, "image_processor") and hasattr(self.processor.image_processor, "do_resize"):
+                self.processor.image_processor.do_resize = False
+            self.model = ViltForQuestionAnswering.from_pretrained(str(p)).to(self.device)
+            self.id2label = {int(k): str(v) for k, v in self.model.config.id2label.items()}
         else:
-            raise NotImplementedError(f"Expected PEFT adapter checkpoint under {p}.")
+            raise NotImplementedError(f"Expected HF model or PEFT adapter checkpoint under {p}.")
 
 
 class _GenerativeHFVLMBase(BaseVQAModel):
@@ -209,6 +269,7 @@ class _GenerativeHFVLMBase(BaseVQAModel):
         self.use_4bit = (
             bool(cfg.load_in_4bit) if cfg.load_in_4bit is not None else bool(preset.get("load_in_4bit", False))
         ) and (device == "cuda")
+        self._logged_input_shape = False
 
     def _quant_config(self):
         if not self.use_4bit:
@@ -267,6 +328,19 @@ class _GenerativeHFVLMBase(BaseVQAModel):
                 out[k] = v
         return out
 
+    def _log_runtime_image_shape(self, inputs: Dict[str, Any]) -> None:
+        if self._logged_input_shape:
+            return
+        pv = inputs.get("pixel_values")
+        grid = inputs.get("image_grid_thw")
+        msg = f"[{self.model_name}] Verified runtime vision inputs:"
+        if isinstance(pv, torch.Tensor):
+            msg += f" pixel_values={tuple(pv.shape)}"
+        if isinstance(grid, torch.Tensor):
+            msg += f" image_grid_thw={grid.tolist()}"
+        print(msg, flush=True)
+        self._logged_input_shape = True
+
     def fit(self, train_samples: List[VQASample], val_samples: List[VQASample]) -> Dict[str, Any]:
         self._ensure_loaded()
         self._maybe_attach_lora()
@@ -274,28 +348,55 @@ class _GenerativeHFVLMBase(BaseVQAModel):
         if hasattr(self.model, "config") and hasattr(self.model.config, "use_cache"):
             self.model.config.use_cache = False
 
+        if self.cfg.batch_size > 1:
+            print(
+                f"[{self.model_name}] NOTE: Generative VLM uses micro-batch=1 with grad_accum_steps={self.cfg.grad_accum_steps} "
+                f"(ignoring cfg.batch_size={self.cfg.batch_size} for VRAM safety).",
+                flush=True,
+            )
+
         params = [p for p in self.model.parameters() if p.requires_grad]
+        trainable_named = [(n, p) for n, p in self.model.named_parameters() if p.requires_grad]
         optimizer = torch.optim.AdamW(params, lr=self.cfg.lr, weight_decay=self.cfg.weight_decay)
         accum = max(1, self.cfg.grad_accum_steps)
         history: List[Dict[str, Any]] = []
+        best_score = -1.0
+        best_trainable_state = None
         import random
 
+        # Deterministic fixed validation slice for checkpoint selection
+        val_slice = []
+        if val_samples:
+            max_v = int(self.preset.get("val_select_cap", 100))
+            if len(val_samples) <= max_v:
+                val_slice = list(val_samples)
+            else:
+                step_sz = max(1, len(val_samples) // max_v)
+                val_slice = val_samples[::step_sz][:max_v]
+
+        n_tr = len(train_samples)
         for ep in range(1, self.cfg.epochs + 1):
             t0 = time.perf_counter()
             self.model.train()
-            order = list(range(len(train_samples)))
+            order = list(range(n_tr))
             random.Random(self.cfg.seed + ep).shuffle(order)
             running_loss = 0.0
             optimizer.zero_grad(set_to_none=True)
 
-            pbar = tqdm(enumerate(order, start=1), total=len(order), desc=f"[{self.model_name}] Ep {ep}/{self.cfg.epochs}", leave=False)
+            pbar = tqdm(enumerate(order, start=1), total=n_tr, desc=f"[{self.model_name}] Ep {ep}/{self.cfg.epochs}", leave=False)
             for step, idx in pbar:
                 batch = self._prepare_train_inputs(train_samples[idx])
+                self._log_runtime_image_shape(batch)
                 out = self.model(**batch)
-                loss = out.loss / accum
-                loss.backward()
+                # Normalize final partial accumulation window accurately
+                rem = n_tr % accum
+                is_last_window = rem != 0 and step > (n_tr - rem)
+                cur_accum = rem if is_last_window else accum
+                if out.loss.requires_grad:
+                    loss = out.loss / float(cur_accum)
+                    loss.backward()
                 running_loss += float(out.loss.detach().cpu())
-                if step % accum == 0 or step == len(order):
+                if step % accum == 0 or step == n_tr:
                     torch.nn.utils.clip_grad_norm_(params, self.cfg.max_grad_norm)
                     optimizer.step()
                     optimizer.zero_grad(set_to_none=True)
@@ -303,18 +404,33 @@ class _GenerativeHFVLMBase(BaseVQAModel):
 
             ep_info: Dict[str, Any] = {
                 "epoch": ep,
-                "train_loss": round(running_loss / max(1, len(order)), 5),
+                "train_loss": round(running_loss / max(1, n_tr), 5),
                 "epoch_sec": round(time.perf_counter() - t0, 2),
             }
-            if val_samples and ep == self.cfg.epochs:
-                # Avoid slow autoregressive decoding every epoch on T4 unless small val
-                vp = self.predict(val_samples[: min(len(val_samples), 150)])
-                ep_info["val_acc_subset"] = round(sum(1 for p in vp if p.correct) / max(1, len(vp)), 5)
+            if val_slice:
+                vp = self.predict(val_slice)
+                vacc = sum(1 for p in vp if p.correct) / max(1, len(vp))
+                ep_info["val_acc_subset"] = round(vacc, 5)
+                ep_info["val_n"] = len(val_slice)
+                if vacc >= best_score:
+                    best_score = vacc
+                    best_trainable_state = {n: p.detach().cpu().clone() for n, p in trainable_named}
+                if hasattr(self.model, "config") and hasattr(self.model.config, "use_cache"):
+                    self.model.config.use_cache = False
             history.append(ep_info)
             print(f"[{self.model_name}] Epoch {ep}/{self.cfg.epochs} | {ep_info}", flush=True)
 
+        if best_trainable_state is not None:
+            with torch.no_grad():
+                for n, p in trainable_named:
+                    p.copy_(best_trainable_state[n].to(p.device, dtype=p.dtype))
         self.train_history = history
-        return {"trained": True, "epochs": self.cfg.epochs, "history": history}
+        return {
+            "trained": True,
+            "epochs": self.cfg.epochs,
+            "best_val_acc_subset": best_score if best_trainable_state is not None else None,
+            "history": history,
+        }
 
     @torch.no_grad()
     def predict(self, samples: List[VQASample]) -> List[Prediction]:
@@ -328,6 +444,7 @@ class _GenerativeHFVLMBase(BaseVQAModel):
         for s in it:
             t0 = time.perf_counter()
             inputs = self._prepare_infer_inputs(s)
+            self._log_runtime_image_shape(inputs)
             prompt_len = int(inputs["input_ids"].shape[1])
             if self.device == "cuda":
                 torch.cuda.synchronize()
@@ -377,12 +494,16 @@ class _GenerativeHFVLMBase(BaseVQAModel):
         from pathlib import Path
         from peft import PeftModel
 
-        self._ensure_loaded()
         p = Path(ckpt_dir)
         if (p / "adapter_config.json").exists():
+            self._ensure_loaded()
             self.model = PeftModel.from_pretrained(self.model, str(p))
+        elif (p / "config.json").exists():
+            self.model = None
+            self.preset = {**self.preset, "hf_model_id": str(p)}
+            self._ensure_loaded()
         else:
-            raise NotImplementedError(f"Expected PEFT adapter checkpoint under {p}.")
+            raise NotImplementedError(f"Expected HF model or PEFT adapter checkpoint under {p}.")
 
 
 @register_model("blip2")
@@ -396,6 +517,8 @@ class BLIP2Model(_GenerativeHFVLMBase):
 
         mid = self.preset["hf_model_id"]
         self.processor = Blip2Processor.from_pretrained(mid)
+        if hasattr(self.processor, "image_processor") and hasattr(self.processor.image_processor, "do_resize"):
+            self.processor.image_processor.do_resize = False
         kwargs: Dict[str, Any] = {"device_map": "auto"} if self.device == "cuda" else {}
         qcfg = self._quant_config()
         if qcfg is not None:
@@ -433,8 +556,14 @@ class SmolVLMModel(_GenerativeHFVLMBase):
 
         mid = self.preset["hf_model_id"]
         self.processor = AutoProcessor.from_pretrained(mid)
-        if hasattr(self.processor, "image_processor") and hasattr(self.processor.image_processor, "do_image_splitting"):
-            self.processor.image_processor.do_image_splitting = False
+        if hasattr(self.processor, "image_processor"):
+            ip = self.processor.image_processor
+            if hasattr(ip, "do_image_splitting"):
+                ip.do_image_splitting = False
+            if hasattr(ip, "do_resize"):
+                ip.do_resize = False
+            elif hasattr(ip, "size") and isinstance(ip.size, dict) and "longest_edge" in ip.size:
+                ip.size = {"longest_edge": self.img_size}
         kwargs: Dict[str, Any] = {"device_map": "auto"} if self.device == "cuda" else {}
         qcfg = self._quant_config()
         if qcfg is not None:

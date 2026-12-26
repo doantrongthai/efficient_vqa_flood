@@ -60,6 +60,7 @@ def profile_model_efficiency(
         _ = model.profile_single(samples[i])
 
     # Timed iterations
+    io_ms: List[float] = []
     p_ms: List[float] = []
     e_ms: List[float] = []
     d_ms: List[float] = []
@@ -73,6 +74,8 @@ def profile_model_efficiency(
         if pw is not None:
             power_samples_mw.append(pw)
         brk = model.profile_single(samples[i % len(samples)])
+        if "io_ms" in brk:
+            io_ms.append(float(brk["io_ms"]))
         p_ms.append(float(brk.get("preprocess_ms", 0.0)))
         e_ms.append(float(brk.get("encode_ms", 0.0)))
         d_ms.append(float(brk.get("head_or_decode_ms", 0.0)))
@@ -85,6 +88,7 @@ def profile_model_efficiency(
         {
             "profile_warmup": w_n,
             "profile_iters": run_n,
+            "io_ms_mean": round(float(np.mean(io_ms)), 3) if io_ms else None,
             "preprocess_ms_mean": round(float(np.mean(p_ms)), 3),
             "encode_ms_mean": round(float(np.mean(e_ms)), 3),
             "head_or_decode_ms_mean": round(float(np.mean(d_ms)), 3),
@@ -112,18 +116,25 @@ def profile_model_efficiency(
     out["process_rss_mb"] = _get_process_rss_mb()
 
     # Best-effort FLOPs measurement via PyTorch built-in FlopCounterMode (batch=1)
+    # Note: FlopCounterMode cannot count custom bitsandbytes 4-bit NF4 kernels accurately.
     gflops = None
-    try:
-        import torch as _t
-        from torch.utils.flop_counter import FlopCounterMode
+    gflops_note = None
+    if out.get("quantized_4bit_detected"):
+        gflops_note = "skipped_quantized_4bit_nf4"
+    else:
+        try:
+            import torch as _t
+            from torch.utils.flop_counter import FlopCounterMode
 
-        if model.get_torch_module() is not None:
-            with FlopCounterMode(display=False) as fc:
-                _ = model.profile_single(samples[0])
-            total_flops = fc.get_total_flops()
-            if total_flops and total_flops > 0:
-                gflops = round(total_flops / 1e9, 4)
-    except Exception:
-        gflops = None
+            if model.get_torch_module() is not None:
+                with FlopCounterMode(display=False) as fc:
+                    _ = model.profile_single(samples[0])
+                total_flops = fc.get_total_flops()
+                if total_flops and total_flops > 0:
+                    gflops = round(total_flops / 1e9, 4)
+        except Exception:
+            gflops = None
     out["gflops"] = gflops
+    if gflops_note:
+        out["gflops_note"] = gflops_note
     return out

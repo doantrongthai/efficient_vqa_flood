@@ -100,18 +100,23 @@ def compute_consistency_metrics(preds: List[Prediction]) -> Dict[str, Any]:
         is_fl = [p for p in items if p.shared_task == "is_flooded"]
 
         if tot and fld:
-            r1_checked += 1
-            if round(fld[0]) <= round(tot[0]):
-                r1_ok += 1
+            # Check all (total, flooded) pairs if multiple exist on the same image
+            for tv in tot:
+                for fv in fld:
+                    r1_checked += 1
+                    if round(fv) <= round(tv):
+                        r1_ok += 1
         if is_fl and fld:
             # Strict implication applies ONLY to presence/overall non-flooded questions
             # (NOT "is the area mostly flooded?" where e.g. 1 flooded house out of 10 is valid!)
-            q_orig = (is_fl[0].original_question or is_fl[0].question).lower()
-            is_strict_non_flood = "mostly" not in q_orig
-            if is_strict_non_flood and is_fl[0].pred_answer == "no":
-                r2_checked += 1
-                if round(fld[0]) == 0:
-                    r2_ok += 1
+            for fl_pred in is_fl:
+                q_orig = (fl_pred.original_question or fl_pred.question).lower()
+                is_strict_non_flood = "mostly" not in q_orig
+                if is_strict_non_flood and fl_pred.pred_answer == "no":
+                    for fv in fld:
+                        r2_checked += 1
+                        if round(fv) == 0:
+                            r2_ok += 1
 
     total_checked = r1_checked + r2_checked
     total_ok = r1_ok + r2_ok
@@ -179,13 +184,26 @@ def compute_all_metrics(preds: List[Prediction], n_bins: int = 15) -> Dict[str, 
     for cat in sorted(by_cat.keys()):
         items = by_cat[cat]
         is_c = all(p.is_counting for p in items)
-        entry: Dict[str, Any] = {
-            "category": cat,
-            "is_counting": is_c,
-            **compute_classification_metrics(items),
-        }
-        if is_c or any(p.is_counting for p in items):
-            entry.update(compute_counting_metrics([p for p in items if p.is_counting]))
+        if is_c:
+            entry: Dict[str, Any] = {
+                "category": cat,
+                "is_counting": True,
+                "n": len(items),
+                "accuracy": round(float(np.mean([p.correct for p in items])), 6),
+                "precision_macro": None,
+                "recall_macro": None,
+                "f1_macro": None,
+                "f1_weighted": None,
+                **compute_counting_metrics(items),
+            }
+        else:
+            entry = {
+                "category": cat,
+                "is_counting": False,
+                **compute_classification_metrics(items),
+            }
+            if any(p.is_counting for p in items):
+                entry.update(compute_counting_metrics([p for p in items if p.is_counting]))
         per_category[cat] = entry
 
     shared_metrics: Dict[str, Dict[str, Any]] = {}

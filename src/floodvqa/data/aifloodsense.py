@@ -279,6 +279,7 @@ def load_aifloodsense(
     # Case 1: Long-format QA table (image, question, answer)
     if q_col is not None and a_col is not None:
         print(f"[AIFloodSense] Parsing as LONG-FORMAT QA (image={img_col}, question={q_col}, answer={a_col})")
+        extreme_count_imgs: set[str] = set()
         for idx, row in df.iterrows():
             img_p = _find_image(row[img_col], img_by_name, img_by_stem)
             if img_p is None:
@@ -291,6 +292,8 @@ def load_aifloodsense(
             rt = str(row[qt_col]) if qt_col and not pd.isna(row[qt_col]) else ""
             cat = map_canonical_category(rt, q_str, str(raw_a))
             ans_norm, is_cnt, ans_num = normalize_answer(raw_a, category=cat, question=q_str)
+            if is_cnt and ans_num is not None and ans_num > 80:
+                extreme_count_imgs.add(img_p.name)
             shared = infer_shared_task(q_str, cat)
             splits.setdefault(sp, []).append(
                 VQASample(
@@ -308,6 +311,11 @@ def load_aifloodsense(
                     answer_num=ans_num,
                     image_path=str(img_p),
                 )
+            )
+        if extreme_count_imgs:
+            print(
+                f"[WARNING] AIFloodSense: detected {len(extreme_count_imgs)} image(s) with building count > 80 "
+                f"(not auto-dropped). Official VQA paper subset filters counts <= 80 (251 train / 43 test = 294 images)."
             )
         return splits
 
@@ -349,6 +357,7 @@ def load_aifloodsense(
             + "\nSpecify `aifloodsense_column_overrides` in Cell 1."
         )
 
+    extreme_count_imgs: set[str] = set()
     for idx, row in df.iterrows():
         img_p = _find_image(row[img_col], img_by_name, img_by_stem)
         if img_p is None:
@@ -369,7 +378,9 @@ def load_aifloodsense(
                     raw_val = "yes"
             q_text, cat, shared = AIFLOODSENSE_QUESTIONS[key]
             ans_norm, is_cnt, ans_num = normalize_answer(raw_val, category=cat, question=q_text)
-            # Filter out invalid extreme building counts if annotated (>80) only if flag present
+            # Track extreme building counts (>80) so paper users know if filtering matches AIFloodSense Table 8
+            if is_cnt and ans_num is not None and ans_num > 80:
+                extreme_count_imgs.add(img_p.name)
             splits.setdefault(sp, []).append(
                 VQASample(
                     sample_id=f"aifs_{sp}_{idx}_{key}",
@@ -388,4 +399,9 @@ def load_aifloodsense(
                     meta={"source_table": best_path.name},
                 )
             )
+    if extreme_count_imgs:
+        print(
+            f"[WARNING] AIFloodSense: detected {len(extreme_count_imgs)} image(s) with building count > 80 "
+            f"(not auto-dropped). Official VQA paper subset filters counts <= 80 (251 train / 43 test = 294 images)."
+        )
     return splits

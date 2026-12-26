@@ -106,9 +106,10 @@ def load_dataset_bundle(
     if shared_only:
         splits = {sp: filter_shared_subset(items) for sp, items in splits.items()}
 
-    # If validation split is missing and we're training (not CV), carve an image-disjoint val slice from train
+    # If validation split is missing and we're training (not CV), carve a fixed image-disjoint val slice
+    # from train (fixed seed=42 so multi-seed runs vary optimization seed on the exact same split!).
     if not splits.get("val") and splits.get("train") and not cfg.use_cv and cfg.val_ratio_if_missing > 0:
-        tr, va = _carve_val_from_train(splits["train"], val_ratio=cfg.val_ratio_if_missing, seed=cfg.seed)
+        tr, va = _carve_val_from_train(splits["train"], val_ratio=cfg.val_ratio_if_missing, seed=42)
         splits["train"] = tr
         splits["val"] = va
 

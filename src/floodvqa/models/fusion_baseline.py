@@ -152,16 +152,42 @@ class DualHeadFusionNet(nn.Module):
         return self.fuse_and_predict(v, t)
 
 
+def _logical_param_count(p: torch.nn.Parameter) -> int:
+    """Return true logical parameter count, accounting for bitsandbytes 4-bit packed tensors."""
+    qs = getattr(p, "quant_state", None)
+    if qs is not None:
+        shape = getattr(qs, "shape", None)
+        if shape is None and isinstance(qs, dict):
+            shape = qs.get("shape")
+        if shape is not None:
+            return int(math.prod(int(d) for d in shape))
+        # Fallback if a 4-bit tensor lacks shape metadata: 2 packed 4-bit weights per uint8 byte
+        if p.dtype == torch.uint8:
+            return int(p.numel() * 2)
+    return int(p.numel())
+
+
 def _count_torch_params(module: nn.Module) -> Dict[str, Any]:
-    total = sum(p.numel() for p in module.parameters())
-    trainable = sum(p.numel() for p in module.parameters() if p.requires_grad)
-    size_mb = sum(p.numel() * p.element_size() for p in module.parameters()) / (1024**2)
+    total = 0
+    trainable = 0
+    size_bytes = 0
+    has_quantized = False
+    for p in module.parameters():
+        n = _logical_param_count(p)
+        if n != p.numel():
+            has_quantized = True
+        total += n
+        size_bytes += p.numel() * p.element_size()
+        if p.requires_grad:
+            trainable += n
+    size_mb = size_bytes / (1024**2)
     return {
         "params_total": int(total),
         "params_trainable": int(trainable),
         "params_total_m": round(total / 1e6, 3),
         "params_trainable_m": round(trainable / 1e6, 3),
         "est_size_mb": round(size_mb, 2),
+        "quantized_4bit_detected": has_quantized,
     }
 
 
@@ -364,8 +390,10 @@ class FusionBaselineModel(BaseVQAModel):
             if self.device == "cuda":
                 torch.cuda.synchronize()
 
+        t_io0 = time.perf_counter()
+        pil_img = sample.load_image()
         t0 = time.perf_counter()
-        pv = self.eval_tf(sample.load_image()).unsqueeze(0).to(self.device)
+        pv = self.eval_tf(pil_img).unsqueeze(0).to(self.device)
         enc = self.tokenizer([sample.question], return_tensors="pt", truncation=True, max_length=32)
         ids = enc["input_ids"].to(self.device)
         mask = enc["attention_mask"].to(self.device)
@@ -384,6 +412,7 @@ class FusionBaselineModel(BaseVQAModel):
         t3 = time.perf_counter()
 
         return {
+            "io_ms": (t0 - t_io0) * 1000.0,
             "preprocess_ms": (t1 - t0) * 1000.0,
             "encode_ms": (t2 - t1) * 1000.0,
             "head_or_decode_ms": (t3 - t2) * 1000.0,
