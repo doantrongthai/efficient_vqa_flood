@@ -206,6 +206,44 @@ def test_aifloodsense_wide_and_floodnet_local_parsers(tmp_path: Path):
     assert len(splits["train"]) == 20  # 4 images x 5 questions
     assert len(splits["test"]) == 10   # 2 images x 5 questions
 
+    # Real official AIFloodSense split CSV filenames & verbatim question headers regression test
+    aifs_real = tmp_path / "aifs_real_schema"
+    for i in range(5):
+        _make_dummy_image(aifs_real / "imgs" / f"{i:03d}.jpg")
+    pd.DataFrame(
+        [
+            {
+                "Img Name": f"{i:03d}.jpg",
+                "How many buildings are in the image?": 10 + i,
+                "What environment is flooded?": "rural" if i % 2 == 0 else "urban/peri-urban",
+                "Is there sky present?": "yes" if i % 2 == 0 else "no",
+                "Is the image flooded?": "yes" if i > 0 else "no",
+                "How many buildings are flooded?": i,
+            }
+            for i in range(3)
+        ]
+    ).to_csv(aifs_real / "AIFloodSense-VQA-train.csv", index=False)
+    pd.DataFrame(
+        [
+            {
+                "Img Name": f"{i:03d}.jpg",
+                "How many buildings are in the image?": 20 + i,
+                "What environment is flooded?": "urban/peri-urban",
+                "Is there sky present?": "no",
+                "Is the image flooded?": "yes",
+                "How many buildings are flooded?": 5,
+            }
+            for i in range(3, 5)
+        ]
+    ).to_csv(aifs_real / "AIFloodSense-VQA-test.csv", index=False)
+    real_splits = load_aifloodsense(cache_dir=tmp_path / "cache_real", local_dir=aifs_real)
+    assert len(real_splits["train"]) == 15  # 3 images x 5 questions
+    assert len(real_splits["test"]) == 10   # 2 images x 5 questions
+    tr_is_fl = [s for s in real_splits["train"] if s.shared_task == "is_flooded"]
+    tr_fld_b = [s for s in real_splits["train"] if s.shared_task == "flooded_buildings"]
+    assert len(tr_is_fl) == 3 and {s.answer for s in tr_is_fl} <= {"yes", "no"}
+    assert len(tr_fld_b) == 3 and all(s.is_counting for s in tr_fld_b)
+
     # FloodNet local JSON (with missing test GT warning)
     fn_dir = tmp_path / "fn"
     _make_dummy_image(fn_dir / "train_image" / "img" / "1.JPG")

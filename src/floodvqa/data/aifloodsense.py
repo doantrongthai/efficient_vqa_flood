@@ -232,7 +232,8 @@ def load_aifloodsense(
     img_by_name = {p.name.lower(): p for p in img_paths}
     img_by_stem = {p.stem.lower(): p for p in img_paths}
 
-    # Discover candidate annotation tables
+    # Discover annotation table(s):
+    # Official AIFloodSense.zip stores split CSVs separately (e.g. AIFloodSense-VQA-train.csv & AIFloodSense-VQA-test.csv).
     candidates = [
         p for p in root.rglob("*")
         if p.is_file() and p.suffix.lower() in {".csv", ".tsv", ".xlsx", ".xls", ".json"}
@@ -255,15 +256,46 @@ def load_aifloodsense(
             + inspect_directory_summary(root)
         )
 
-    best_score, best_path, df = tables[0]
+    # Combine official split-specific VQA CSVs (train/val/test) when present
+    vqa_split_tables: List[tuple[str, Path, pd.DataFrame]] = []
+    for sc, p, tdf in tables:
+        stem_low = p.stem.lower()
+        if "vqa" in stem_low and any(tok in stem_low for tok in ("train", "test", "val", "valid")):
+            if "test" in stem_low:
+                sp_tag = "test"
+            elif "val" in stem_low or "valid" in stem_low:
+                sp_tag = "val"
+            else:
+                sp_tag = "train"
+            tdf = tdf.copy()
+            tdf.columns = [str(c) for c in tdf.columns]
+            vqa_split_tables.append((sp_tag, p, tdf))
+
+    if vqa_split_tables:
+        dfs_merged: List[pd.DataFrame] = []
+        used_names = []
+        for sp_tag, p, tdf in sorted(vqa_split_tables, key=lambda x: x[0]):
+            tdf = tdf.copy()
+            tdf["__aifs_split__"] = sp_tag
+            dfs_merged.append(tdf)
+            used_names.append(f"{p.relative_to(root)}({sp_tag}={len(tdf)})")
+        df = pd.concat(dfs_merged, ignore_index=True)
+        best_path = vqa_split_tables[0][1]
+        best_score = tables[0][0]
+        print(f"[AIFloodSense] Discovered {len(img_paths)} images, merged official VQA splits: {', '.join(used_names)}")
+    else:
+        best_score, best_path, df = tables[0]
+        df = df.copy()
+        df.columns = [str(c) for c in df.columns]
+        print(f"[AIFloodSense] Discovered {len(img_paths)} images, best annotation table: {best_path.relative_to(root)} (rows={len(df)}, score={best_score})")
+
     cols = [str(c) for c in df.columns]
     df.columns = cols
-    print(f"[AIFloodSense] Discovered {len(img_paths)} images, best annotation table: {best_path.relative_to(root)} (rows={len(df)}, score={best_score})")
     print(f"[AIFloodSense] Columns: {cols}")
 
     ov = column_overrides or {}
-    img_col = _match_column(cols, ["image", "image_id", "image_name", "filename", "file_name", "file", "img_name", "img", "id", "_key"], ov.get("image"))
-    split_col = _match_column(cols, ["split", "set", "subset", "fold", "vqa_split", "partition"], ov.get("split"))
+    img_col = _match_column(cols, ["img_name", "image", "image_id", "image_name", "filename", "file_name", "file", "img", "id", "_key"], ov.get("image"))
+    split_col = "__aifs_split__" if "__aifs_split__" in cols else _match_column(cols, ["split", "set", "subset", "fold", "vqa_split", "partition"], ov.get("split"))
     q_col = _match_column(cols, ["question", "query", "prompt"], ov.get("question"))
     a_col = _match_column(cols, ["answer", "ground_truth", "label", "response", "gt"], ov.get("answer"))
     qt_col = _match_column(cols, ["question_type", "type", "category", "task"], ov.get("question_type"))
@@ -320,32 +352,61 @@ def load_aifloodsense(
         return splits
 
     # Case 2: Wide-format per-image metadata table -> generate 5 canonical VQA questions
+    # Match exact official AIFloodSense-VQA-*.csv question headers first, then prevent cross-column collisions.
+    total_bldg_col = _match_column(
+        cols,
+        [
+            "How many buildings are in the image?",
+            "How many buildings are present in the image?",
+            "total_buildings", "num_buildings", "building_count", "buildings_count", "buildings", "n_buildings",
+        ],
+        ov.get("total_buildings"),
+    )
+    flooded_bldg_col = _match_column(
+        [c for c in cols if c != total_bldg_col],
+        [
+            "How many buildings are flooded?",
+            "How many flooded buildings are in the image?",
+            "flooded_buildings", "num_flooded_buildings", "flooded_building_count", "n_flooded_buildings", "buildings_flooded", "buildings_are_flooded",
+        ],
+        ov.get("flooded_buildings"),
+    )
+    env_col = _match_column(
+        [c for c in cols if c not in {total_bldg_col, flooded_bldg_col}],
+        [
+            "What environment is flooded?",
+            "Whether the image depicts a rural or urban/peri-urban region?",
+            "environment_type", "environment", "env_type", "region_type", "area_type", "rural_urban", "urban_rural", "scene",
+        ],
+        ov.get("environment_type"),
+    )
+    sky_col = _match_column(
+        [c for c in cols if c not in {total_bldg_col, flooded_bldg_col, env_col}],
+        [
+            "Is there sky present?",
+            "Whether the image contains visible sky?",
+            "sky_presence", "visible_sky", "has_sky", "sky", "camera_angle",
+        ],
+        ov.get("sky_presence"),
+    )
+    # Exclude columns already claimed by other tasks so "What environment is flooded?" NEVER collides with `is_flooded`!
+    used_cols = {c for c in (total_bldg_col, flooded_bldg_col, env_col, sky_col, img_col, split_col) if c is not None}
+    remaining_for_flooded = [c for c in cols if c not in used_cols]
+    is_flooded_col = _match_column(
+        remaining_for_flooded,
+        [
+            "Is the image flooded?",
+            "Whether the image is flooded?",
+            "is_flooded", "image_flooded", "flood_presence", "flood_status", "flooded",
+        ],
+        ov.get("is_flooded"),
+    )
     col_map = {
-        "total_buildings": _match_column(
-            cols,
-            ["total_buildings", "num_buildings", "building_count", "buildings_count", "buildings", "n_buildings"],
-            ov.get("total_buildings"),
-        ),
-        "flooded_buildings": _match_column(
-            cols,
-            ["flooded_buildings", "num_flooded_buildings", "flooded_building_count", "n_flooded_buildings", "buildings_flooded"],
-            ov.get("flooded_buildings"),
-        ),
-        "environment_type": _match_column(
-            cols,
-            ["environment_type", "environment", "env_type", "region_type", "area_type", "rural_urban", "urban_rural", "scene"],
-            ov.get("environment_type"),
-        ),
-        "sky_presence": _match_column(
-            cols,
-            ["sky_presence", "visible_sky", "has_sky", "sky", "camera_angle"],
-            ov.get("sky_presence"),
-        ),
-        "is_flooded": _match_column(
-            cols,
-            ["is_flooded", "flooded", "flood_presence", "flood_status"],
-            ov.get("is_flooded"),
-        ),
+        "total_buildings": total_bldg_col,
+        "flooded_buildings": flooded_bldg_col,
+        "environment_type": env_col,
+        "sky_presence": sky_col,
+        "is_flooded": is_flooded_col,
     }
     print(f"[AIFloodSense] Parsing as WIDE-FORMAT metadata -> 5 canonical VQA questions. Mapping: {col_map}")
 
