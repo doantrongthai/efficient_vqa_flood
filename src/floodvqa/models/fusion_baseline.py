@@ -18,10 +18,16 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 from tqdm.auto import tqdm
 
-from floodvqa.data.transforms import build_eval_transform, build_train_transform
+from floodvqa.data.transforms import (
+    build_eval_transform,
+    build_image_tensor_cache,
+    build_train_transform,
+    gpu_batch_transform,
+    pil_to_uint8_tensor,
+)
 from floodvqa.models.base import BaseVQAModel, Prediction, make_prediction, register_model
 from floodvqa.schema import VQASample
-from floodvqa.utils import atomic_torch_save, get_amp_dtype, load_resume_checkpoint
+from floodvqa.utils import atomic_torch_save, get_amp_dtype, load_resume_checkpoint, save_json, save_jsonl
 
 
 class _VQATorchDataset(Dataset):
@@ -32,12 +38,16 @@ class _VQATorchDataset(Dataset):
         tokenizer,
         ans2idx: Dict[str, int],
         max_len: int = 32,
+        image_cache: Optional[Dict[str, Any]] = None,
+        img_size: int = 224,
     ):
         self.samples = samples
         self.transform = transform
         self.tokenizer = tokenizer
         self.ans2idx = ans2idx
         self.max_len = max_len
+        self.image_cache = image_cache
+        self.img_size = img_size
         # Pre-tokenize text (questions are short & repetitive -> huge Edge speedup!)
         self.encodings = tokenizer(
             [s.question for s in samples],
@@ -52,7 +62,14 @@ class _VQATorchDataset(Dataset):
 
     def __getitem__(self, idx: int) -> Dict[str, Any]:
         s = self.samples[idx]
-        img = self.transform(s.load_image())
+        if self.image_cache is not None:
+            key = s.image_path or s.image_id
+            img = self.image_cache.get(key)
+            if img is None:
+                img = pil_to_uint8_tensor(s.load_image(), img_size=self.img_size)
+                self.image_cache[key] = img
+        else:
+            img = self.transform(s.load_image())
         cls_target = self.ans2idx.get(s.answer, -100) if not s.is_counting else -100
         num_target = float(s.answer_num) if (s.is_counting and s.answer_num is not None) else -1.0
         return {
@@ -199,6 +216,8 @@ class FusionBaselineModel(BaseVQAModel):
         super().__init__(model_name, preset, cfg, device)
         self.img_size = int(preset.get("img_size", 224))
         self.dual_head = bool(preset.get("dual_head", True))
+        self.cache_images_in_ram = bool(preset.get("cache_images_in_ram", True))
+        self._image_cache: Optional[Dict[str, Any]] = {} if self.cache_images_in_ram else None
         self.tokenizer = None
         self.net: Optional[DualHeadFusionNet] = None
         self.ans2idx: Dict[str, int] = {}
@@ -251,14 +270,33 @@ class FusionBaselineModel(BaseVQAModel):
         self._init_net()
         assert self.net is not None
 
-        tr_ds = _VQATorchDataset(train_samples, build_train_transform(self.img_size), self.tokenizer, self.ans2idx)
+        tr_unique = len({(s.image_path or s.image_id) for s in train_samples})
+        use_cache = self.cache_images_in_ram and tr_unique <= 4000
+        img_cache: Optional[Dict[str, Any]] = None
+        if use_cache:
+            img_cache = build_image_tensor_cache(
+                train_samples,
+                img_size=self.img_size,
+                cache=self._image_cache,
+                desc=f"[{self.model_name}] Cache train imgs",
+            )
+            self._image_cache = img_cache
+
+        tr_ds = _VQATorchDataset(
+            train_samples,
+            None if use_cache else build_train_transform(self.img_size),
+            self.tokenizer,
+            self.ans2idx,
+            image_cache=img_cache,
+            img_size=self.img_size,
+        )
         gen = torch.Generator().manual_seed(self.cfg.seed)
         tr_loader = DataLoader(
             tr_ds,
             batch_size=self.cfg.batch_size,
             shuffle=True,
             generator=gen,
-            num_workers=self.cfg.num_workers,
+            num_workers=0 if use_cache else self.cfg.num_workers,
             pin_memory=(self.device == "cuda"),
         )
 
@@ -304,6 +342,8 @@ class FusionBaselineModel(BaseVQAModel):
             pbar = tqdm(tr_loader, desc=f"[{self.model_name}] Ep {ep}/{self.cfg.epochs}", leave=False)
             for batch in pbar:
                 pv = batch["pixel_values"].to(self.device, non_blocking=True)
+                if pv.dtype == torch.uint8:
+                    pv = gpu_batch_transform(pv, train=True)
                 ids = batch["input_ids"].to(self.device, non_blocking=True)
                 mask = batch["attention_mask"].to(self.device, non_blocking=True)
                 cls_t = batch["cls_target"].to(self.device, non_blocking=True)
@@ -382,7 +422,26 @@ class FusionBaselineModel(BaseVQAModel):
         assert self.net is not None
         self.net.eval()
 
-        ds = _VQATorchDataset(samples, self.eval_tf, self.tokenizer, self.ans2idx)
+        ev_unique = len({(s.image_path or s.image_id) for s in samples})
+        use_cache = self.cache_images_in_ram and ev_unique <= 4000
+        img_cache: Optional[Dict[str, Any]] = None
+        if use_cache:
+            img_cache = build_image_tensor_cache(
+                samples,
+                img_size=self.img_size,
+                cache=self._image_cache,
+                desc=f"[{self.model_name}] Cache eval imgs",
+            )
+            self._image_cache = img_cache
+
+        ds = _VQATorchDataset(
+            samples,
+            None if use_cache else self.eval_tf,
+            self.tokenizer,
+            self.ans2idx,
+            image_cache=img_cache,
+            img_size=self.img_size,
+        )
         loader = DataLoader(ds, batch_size=self.cfg.eval_batch_size, shuffle=False, num_workers=0)
 
         preds: List[Prediction] = []
@@ -391,6 +450,8 @@ class FusionBaselineModel(BaseVQAModel):
         for batch in it:
             t0 = time.perf_counter()
             pv = batch["pixel_values"].to(self.device)
+            if pv.dtype == torch.uint8:
+                pv = gpu_batch_transform(pv, train=False)
             ids = batch["input_ids"].to(self.device)
             mask = batch["attention_mask"].to(self.device)
             with self._amp_ctx():
@@ -484,3 +545,101 @@ class FusionBaselineModel(BaseVQAModel):
         assert self.net is not None
         state = torch.load(p / "model.pt", map_location=self.device, weights_only=True)
         self.net.load_state_dict(state)
+
+    @torch.no_grad()
+    def export_train_soft_targets(
+        self,
+        train_samples: List[VQASample],
+        out_path: str | Path,
+        forbidden_image_ids: Optional[set] = None,
+    ) -> Optional[Path]:
+        """Export zero-leakage TRAIN-split soft logits & continuous count predictions for KD."""
+        from pathlib import Path as _Path
+
+        if self.net is None or not train_samples:
+            return None
+        train_imgs = {s.image_id for s in train_samples}
+        if forbidden_image_ids and (train_imgs & forbidden_image_ids):
+            raise ValueError("Refusing to export teacher soft targets overlapping val/test images!")
+
+        self.net.eval()
+        tr_unique = len({(s.image_path or s.image_id) for s in train_samples})
+        use_cache = self.cache_images_in_ram and tr_unique <= 4000
+        img_cache = (
+            build_image_tensor_cache(train_samples, img_size=self.img_size, cache=self._image_cache)
+            if use_cache
+            else None
+        )
+        ds = _VQATorchDataset(
+            train_samples,
+            None if use_cache else self.eval_tf,
+            self.tokenizer,
+            self.ans2idx,
+            image_cache=img_cache,
+            img_size=self.img_size,
+        )
+        loader = DataLoader(ds, batch_size=self.cfg.eval_batch_size, shuffle=False, num_workers=0)
+
+        ans_vocab = [self.idx2ans[i] for i in range(len(self.idx2ans))]
+        rows: List[Dict[str, Any]] = []
+        offset = 0
+        for batch in loader:
+            pv = batch["pixel_values"].to(self.device)
+            if pv.dtype == torch.uint8:
+                pv = gpu_batch_transform(pv, train=False)
+            ids = batch["input_ids"].to(self.device)
+            mask = batch["attention_mask"].to(self.device)
+            with self._amp_ctx():
+                logits, cnt_pred = self.net(pv, ids, mask)
+                logits_f = logits.float().cpu()
+                probs_f = F.softmax(logits_f, dim=-1)
+                confs_f, idxs_f = probs_f.max(dim=-1)
+                cnt_f = cnt_pred.float().cpu() if cnt_pred is not None else None
+
+            for i in range(len(pv)):
+                s = train_samples[offset + i]
+                if s.is_counting and self.dual_head and cnt_f is not None:
+                    num = float(max(0.0, cnt_f[i].item()))
+                    frac_err = abs(num - round(num))
+                    conf = float(max(0.1, min(0.99, 1.0 - 1.5 * frac_err)))
+                    rows.append(
+                        {
+                            "sample_id": str(s.sample_id),
+                            "image_id": str(s.image_id),
+                            "is_counting": True,
+                            "pred_answer": str(int(round(num))),
+                            "pred_num": round(num, 4),
+                            "confidence": round(conf, 4),
+                        }
+                    )
+                else:
+                    idx_c = int(idxs_f[i].item())
+                    rows.append(
+                        {
+                            "sample_id": str(s.sample_id),
+                            "image_id": str(s.image_id),
+                            "is_counting": False,
+                            "pred_answer": self.idx2ans.get(idx_c, ""),
+                            "pred_num": None,
+                            "confidence": round(float(confs_f[i].item()), 4),
+                            "logits": [round(float(v), 4) for v in logits_f[i].tolist()],
+                        }
+                    )
+            offset += len(pv)
+
+        p = _Path(out_path)
+        save_jsonl(rows, p)
+        save_json(
+            {
+                "model_name": self.model_name,
+                "split": "train",
+                "n_samples": len(rows),
+                "n_images": len(train_imgs),
+                "train_image_ids": sorted(train_imgs),
+                "ans_vocab": ans_vocab,
+                "has_logits": True,
+            },
+            p.parent / "teacher_train_meta.json",
+        )
+        print(f"[{self.model_name}] Saved zero-leakage train soft targets ({len(rows)} rows, {len(train_imgs)} imgs) -> {p}", flush=True)
+        return p

@@ -103,6 +103,48 @@ models:
       lr: 3.0e-4
       source: "Ultra-light ablation budget (40 ep, bs=32, AdamW lr=3e-4; matched with mobilenetv3_bilstm)"
 
+  mobilenetv3_bilstm_v2:
+    group: "proposed"
+    display_name: "Proposed V2: MobileNetV3-S + BiLSTM + Density/Tail/Entail/Soft-KD (~2.0M)"
+    backend: "ultra_light"
+    vision_type: "mobilenetv3_small"
+    pretrained: true
+    use_evidence: true
+    use_density_count: true
+    use_consistency: true
+    use_count_clamp: true
+    consistency_weight: 0.25
+    use_decomposition_loss: true
+    decomposition_weight: 0.15
+    use_entailment_loss: true
+    entailment_weight: 0.25
+    tail_count_alpha: 0.6
+    tail_count_max_weight: 3.0
+    log_count_weight: 0.2
+    count_beta: 1.0
+    use_kd: true
+    kd_weight: 0.35
+    kd_temp: 2.0
+    kd_filter_counting: true
+    ema_decay: 0.995
+    teacher_model: "convnext_tiny_distilbert_mul"  # auto-discovers train-split/fold-matched teacher_train_outputs.jsonl
+    teacher_preds_path: null
+    img_size: 224
+    hidden_dim: 256
+    embed_dim: 96
+    lstm_hidden: 128
+    lstm_layers: 1
+    dropout: 0.2
+    edge_friendly: true
+    reference: "Proposed V2: 7x7 spatial density-map count + p75 tail-weighted Huber + decomposition/entailment consistency + reliable-teacher-filtered soft-logit KD"
+    recommended_recipe:
+      epochs: 40
+      batch_size: 32
+      eval_batch_size: 64
+      grad_accum_steps: 1
+      lr: 3.0e-4
+      source: "Ultra-light V2 matched budget (40 ep, bs=32, AdamW lr=3e-4; RAM uint8 cache + GPU batch aug)"
+
   # --- Official Vendored Published Baselines (adapted verbatim from official repos!) ---
   # See src/floodvqa/third_party/THIRD_PARTY_NOTICES.md for pinned commits & licenses.
   kane2022_cnx_mul:

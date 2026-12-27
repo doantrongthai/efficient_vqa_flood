@@ -18,13 +18,20 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 from tqdm.auto import tqdm
 
-from floodvqa.data.transforms import build_eval_transform, build_train_transform
+from floodvqa.data.transforms import (
+    build_eval_transform,
+    build_image_tensor_cache,
+    build_train_transform,
+    gpu_batch_transform,
+    pil_to_uint8_tensor,
+)
 from floodvqa.models.base import BaseVQAModel, Prediction, make_prediction, register_model
 from floodvqa.models.fusion_baseline import _count_torch_params
 from floodvqa.models.proposed_template import MicroEvidenceModule
@@ -197,7 +204,7 @@ class BiLSTMTextEncoder(nn.Module):
 
 
 class UltraLightVQANet(nn.Module):
-    """Unified <5M-param Edge VQA network supporting all 3 experimental tiers."""
+    """Unified <5M-param Edge VQA network supporting v1 baselines and v2 density-map counting."""
 
     def __init__(
         self,
@@ -211,9 +218,11 @@ class UltraLightVQANet(nn.Module):
         lstm_layers: int = 1,
         dropout: float = 0.2,
         use_evidence: bool = False,
+        use_density_count: bool = False,
     ):
         super().__init__()
         self.use_evidence = use_evidence
+        self.use_density_count = use_density_count
 
         if vision_type == "tiny_cnn":
             self.vision = TinyCNNBackbone(out_channels=256)
@@ -245,6 +254,21 @@ class UltraLightVQANet(nn.Module):
             self.evidence = None
             head_extra = 0
 
+        if use_density_count:
+            dens_in = vis_dim + (4 if use_evidence else 0)
+            self.density_head = nn.Sequential(
+                nn.Conv2d(dens_in, 64, kernel_size=1, bias=False),
+                nn.BatchNorm2d(64),
+                nn.SiLU(inplace=True),
+                nn.Conv2d(64, 3, kernel_size=1),  # [total, flooded, non_flooded]
+            )
+            # Keep initial 7x7 spatial sum small (~1.5 buildings) instead of ~34.0
+            nn.init.constant_(self.density_head[-1].bias, -3.5)
+            self.density_gate = nn.Parameter(torch.zeros(3))
+        else:
+            self.density_head = None
+            self.density_gate = None
+
         self.trunk = nn.Sequential(
             nn.Linear(hidden_dim, hidden_dim),
             nn.LayerNorm(hidden_dim),
@@ -259,17 +283,29 @@ class UltraLightVQANet(nn.Module):
         # Learned confidence head for Edge calibration & abstention
         self.conf_head = nn.Sequential(nn.Linear(hidden_dim + head_extra, 64), nn.GELU(), nn.Linear(64, 1))
 
-    def encode_vision(self, pixel_values: torch.Tensor) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    def encode_vision(
+        self,
+        pixel_values: torch.Tensor,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
         feat_map = self.vision(pixel_values)  # B x C x H x W
-        if self.evidence is not None:
-            ev_map = self.evidence(feat_map)  # B x 4 x H x W [flood_clean, bldg, sky, contact]
+        ev_map = self.evidence(feat_map) if self.evidence is not None else None
+        if ev_map is not None:
             ev_stats = torch.cat([ev_map.mean(dim=(-2, -1)), ev_map.amax(dim=(-2, -1))], dim=-1)  # B x 8
             attn_w = (ev_map[:, 0:1] + ev_map[:, 1:2] + 0.1).detach()
             vis_pool = (feat_map * attn_w).sum(dim=(-2, -1)) / attn_w.sum(dim=(-2, -1)).clamp(min=1e-6)
             v = self.vis_proj(vis_pool) + 0.25 * self.ev_proj(ev_stats)
-            return v, ev_stats
-        vis_pool = feat_map.mean(dim=(-2, -1))
-        return self.vis_proj(vis_pool), None
+        else:
+            ev_stats = None
+            vis_pool = feat_map.mean(dim=(-2, -1))
+            v = self.vis_proj(vis_pool)
+
+        if self.density_head is not None:
+            dens_in = torch.cat([feat_map, ev_map], dim=1) if ev_map is not None else feat_map
+            # Extensive 7x7 spatial density integral: naturally scales to unseen high counts!
+            density_counts = F.softplus(self.density_head(dens_in)).sum(dim=(-2, -1))  # B x 3
+        else:
+            density_counts = None
+        return v, ev_stats, density_counts
 
     def encode_text(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
         return self.text(input_ids, attention_mask)
@@ -279,6 +315,7 @@ class UltraLightVQANet(nn.Module):
         v: torch.Tensor,
         t: torch.Tensor,
         ev_stats: Optional[torch.Tensor],
+        density_counts: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         if self.use_evidence and ev_stats is not None:
             h_mod = v * (1.0 + 0.5 * torch.tanh(self.film_gamma(t))) + 0.5 * self.film_beta(t)
@@ -288,13 +325,28 @@ class UltraLightVQANet(nn.Module):
             h = self.trunk(v * t)
             h_cnt = h
 
-        return {
+        mlp_tot = F.softplus(self.total_count_head(h_cnt).squeeze(-1))
+        mlp_fld = F.softplus(self.flooded_count_head(h_cnt).squeeze(-1))
+        mlp_nf = F.softplus(self.non_flooded_count_head(h_cnt).squeeze(-1))
+
+        if density_counts is not None and self.density_gate is not None:
+            g = torch.sigmoid(self.density_gate)
+            pred_tot = g[0] * density_counts[:, 0] + (1.0 - g[0]) * mlp_tot
+            pred_fld = g[1] * density_counts[:, 1] + (1.0 - g[1]) * mlp_fld
+            pred_nf = g[2] * density_counts[:, 2] + (1.0 - g[2]) * mlp_nf
+        else:
+            pred_tot, pred_fld, pred_nf = mlp_tot, mlp_fld, mlp_nf
+
+        out: Dict[str, torch.Tensor] = {
             "logits": self.cls_head(h),
-            "pred_total": F.softplus(self.total_count_head(h_cnt).squeeze(-1)),
-            "pred_flooded": F.softplus(self.flooded_count_head(h_cnt).squeeze(-1)),
-            "pred_non_flooded": F.softplus(self.non_flooded_count_head(h_cnt).squeeze(-1)),
+            "pred_total": pred_tot,
+            "pred_flooded": pred_fld,
+            "pred_non_flooded": pred_nf,
             "conf_logit": self.conf_head(h_cnt).squeeze(-1),
         }
+        if density_counts is not None:
+            out["density_counts"] = density_counts
+        return out
 
     def forward(
         self,
@@ -302,9 +354,9 @@ class UltraLightVQANet(nn.Module):
         input_ids: torch.Tensor,
         attention_mask: torch.Tensor,
     ) -> Dict[str, torch.Tensor]:
-        v, ev_stats = self.encode_vision(pixel_values)
+        v, ev_stats, density_counts = self.encode_vision(pixel_values)
         t = self.encode_text(input_ids, attention_mask)
-        return self.fuse_and_predict(v, t, ev_stats)
+        return self.fuse_and_predict(v, t, ev_stats, density_counts)
 
 
 def _count_slot(sample: VQASample) -> int:
@@ -316,6 +368,22 @@ def _count_slot(sample: VQASample) -> int:
     return 0
 
 
+def _build_image_flood_map(samples: List[VQASample]) -> Dict[str, int]:
+    """Infer strict image-level is_flooded label from training samples only (0=no, 1=yes)."""
+    out: Dict[str, int] = {}
+    for s in samples:
+        if s.shared_task != "is_flooded":
+            continue
+        orig_q = str(s.meta.get("original_question", s.question)).lower()
+        if "mostly" in orig_q:
+            continue
+        if s.answer == "yes":
+            out[s.image_id] = 1
+        elif s.answer == "no" and s.image_id not in out:
+            out[s.image_id] = 0
+    return out
+
+
 class _UltraLightDataset(Dataset):
     def __init__(
         self,
@@ -324,15 +392,25 @@ class _UltraLightDataset(Dataset):
         tokenizer: SimpleWordTokenizer,
         ans2idx: Dict[str, int],
         teacher_map: Optional[Dict[str, Dict[str, Any]]] = None,
+        teacher_vocab: Optional[List[str]] = None,
+        img_flood_map: Optional[Dict[str, int]] = None,
         image_cache: Optional[Dict[str, Any]] = None,
+        img_size: int = 224,
     ):
         self.samples = samples
         self.transform = transform
         self.ans2idx = ans2idx
+        self.num_classes = max(1, len(ans2idx))
         self.ids, self.masks = tokenizer.batch_encode([s.question for s in samples])
         self.slots = [_count_slot(s) for s in samples]
         self.teacher_map = teacher_map or {}
+        self.teacher_vocab = teacher_vocab or []
+        self.t_col_pairs: List[Tuple[int, int]] = [
+            (ti, ans2idx[ans]) for ti, ans in enumerate(self.teacher_vocab) if ans in ans2idx
+        ]
+        self.img_flood_map = img_flood_map or {}
         self.image_cache = image_cache
+        self.img_size = img_size
 
     def __len__(self) -> int:
         return len(self.samples)
@@ -341,27 +419,37 @@ class _UltraLightDataset(Dataset):
         s = self.samples[idx]
         if self.image_cache is not None:
             key = s.image_path or s.image_id
-            pil_img = self.image_cache.get(key)
-            if pil_img is None:
-                pil_img = s.load_image()
-                self.image_cache[key] = pil_img
+            img = self.image_cache.get(key)
+            if img is None:
+                img = pil_to_uint8_tensor(s.load_image(), img_size=self.img_size)
+                self.image_cache[key] = img
         else:
-            pil_img = s.load_image()
-        img = self.transform(pil_img)
+            img = self.transform(s.load_image())
         cls_target = self.ans2idx.get(s.answer, -100) if not s.is_counting else -100
         num_target = float(s.answer_num) if (s.is_counting and s.answer_num is not None) else -1.0
+        img_is_flooded = self.img_flood_map.get(s.image_id, -1)
 
-        # External teacher distillation target (if provided for this sample_id)
-        tr = self.teacher_map.get(s.sample_id)
+        # External teacher distillation target (strictly mapped by sample_id)
+        tr = self.teacher_map.get(str(s.sample_id))
         t_cls = -100
         t_num = -1.0
         t_conf = 0.0
+        t_logits = torch.zeros(self.num_classes, dtype=torch.float32)
+        t_logits_valid = torch.zeros(self.num_classes, dtype=torch.bool)
+        has_t_logits = 0
         if tr is not None:
             t_conf = float(tr.get("confidence", 0.5))
             if s.is_counting and tr.get("pred_num") is not None:
                 t_num = float(tr["pred_num"])
-            elif (not s.is_counting) and tr.get("pred_answer") in self.ans2idx:
-                t_cls = self.ans2idx[tr["pred_answer"]]
+            elif not s.is_counting:
+                raw_lg = tr.get("logits")
+                if raw_lg is not None and self.t_col_pairs and len(raw_lg) == len(self.teacher_vocab):
+                    for ti, si in self.t_col_pairs:
+                        t_logits[si] = float(raw_lg[ti])
+                        t_logits_valid[si] = True
+                    has_t_logits = 1 if t_logits_valid.sum().item() >= 2 else 0
+                if tr.get("pred_answer") in self.ans2idx:
+                    t_cls = self.ans2idx[tr["pred_answer"]]
 
         return {
             "pixel_values": img,
@@ -371,9 +459,13 @@ class _UltraLightDataset(Dataset):
             "num_target": torch.tensor(num_target, dtype=torch.float32),
             "is_counting": torch.tensor(1 if s.is_counting else 0, dtype=torch.long),
             "count_slot": torch.tensor(self.slots[idx], dtype=torch.long),
+            "img_is_flooded": torch.tensor(img_is_flooded, dtype=torch.long),
             "teacher_cls": torch.tensor(t_cls, dtype=torch.long),
             "teacher_num": torch.tensor(t_num, dtype=torch.float32),
             "teacher_conf": torch.tensor(t_conf, dtype=torch.float32),
+            "teacher_logits": t_logits,
+            "teacher_logits_valid": t_logits_valid,
+            "has_teacher_logits": torch.tensor(has_t_logits, dtype=torch.long),
         }
 
 
@@ -387,12 +479,22 @@ class UltraLightBiLSTMModel(BaseVQAModel):
         self.cache_images_in_ram = bool(preset.get("cache_images_in_ram", True))
         self._image_cache: Optional[Dict[str, Any]] = {} if self.cache_images_in_ram else None
         self.use_evidence = bool(preset.get("use_evidence", False))
+        self.use_density_count = bool(preset.get("use_density_count", False))
         self.use_consistency = bool(preset.get("use_consistency", False))
         self.use_count_clamp = bool(preset.get("use_count_clamp", self.use_consistency))
         self.consistency_weight = float(preset.get("consistency_weight", 0.25))
+        self.use_decomposition_loss = bool(preset.get("use_decomposition_loss", False))
+        self.decomposition_weight = float(preset.get("decomposition_weight", 0.15))
+        self.use_entailment_loss = bool(preset.get("use_entailment_loss", False))
+        self.entailment_weight = float(preset.get("entailment_weight", 0.25))
+        self.tail_count_alpha = float(preset.get("tail_count_alpha", 0.0))
+        self.tail_count_max_weight = float(preset.get("tail_count_max_weight", 3.0))
+        self.log_count_weight = float(preset.get("log_count_weight", 0.0))
+        self.count_beta = float(preset.get("count_beta", 1.0))
         self.use_kd = bool(preset.get("use_kd", False))
         self.kd_weight = float(preset.get("kd_weight", 0.3))
         self.kd_temp = float(preset.get("kd_temp", 2.0))
+        self.kd_filter_counting = bool(preset.get("kd_filter_counting", True))
         self.ema_decay = float(preset.get("ema_decay", 0.995))
 
         self.tokenizer: Optional[SimpleWordTokenizer] = None
@@ -429,18 +531,61 @@ class UltraLightBiLSTMModel(BaseVQAModel):
                 lstm_layers=int(self.preset.get("lstm_layers", 1)),
                 dropout=float(self.preset.get("dropout", 0.2)),
                 use_evidence=self.use_evidence,
+                use_density_count=self.use_density_count,
             ).to(self.device)
 
-    def _load_teacher_map(self) -> Dict[str, Dict[str, Any]]:
+    def _load_teacher_bundle(
+        self,
+        train_samples: List[VQASample],
+        val_samples: List[VQASample],
+    ) -> Tuple[Dict[str, Dict[str, Any]], List[str], bool]:
+        """Load teacher targets with strict anti-leakage filtering to train_samples only."""
         t_path = self.preset.get("teacher_preds_path")
         if not t_path:
-            return {}
+            return {}, [], False
         p = Path(t_path)
         if not p.exists():
-            print(f"[{self.model_name}] WARNING: teacher_preds_path not found: {p}. Falling back to EMA self-KD.")
-            return {}
+            print(f"[{self.model_name}] WARNING: teacher_preds_path not found: {p}. Falling back to EMA self-KD.", flush=True)
+            return {}, [], False
+
+        train_ids = {str(s.sample_id) for s in train_samples}
+        val_imgs = {str(s.image_id) for s in val_samples}
+        meta_path = p.parent / "teacher_train_meta.json"
+        teacher_vocab: List[str] = []
+        has_soft_logits = False
+        if meta_path.exists():
+            meta = load_json(meta_path)
+            teacher_vocab = [str(v) for v in meta.get("ans_vocab", [])]
+            t_imgs = {str(x) for x in meta.get("train_image_ids", [])}
+            if t_imgs and (t_imgs & val_imgs):
+                print(
+                    f"[{self.model_name}] WARNING: teacher meta overlaps {len(t_imgs & val_imgs)} val images! Disabling external KD to prevent leakage.",
+                    flush=True,
+                )
+                return {}, [], False
+            has_soft_logits = bool(meta.get("has_logits", False) and teacher_vocab)
+
         rows = load_jsonl(p)
-        return {str(r["sample_id"]): r for r in rows if "sample_id" in r}
+        t_map: Dict[str, Dict[str, Any]] = {}
+        dropped = 0
+        for r in rows:
+            sid = str(r.get("sample_id", ""))
+            if not sid:
+                continue
+            if sid not in train_ids:
+                dropped += 1
+                continue
+            t_map[sid] = r
+            if not has_soft_logits and r.get("logits") is not None and teacher_vocab:
+                has_soft_logits = True
+        if dropped > 0:
+            print(
+                f"[{self.model_name}] [KD Guard] Kept {len(t_map)} train-matched teacher rows, ignored {dropped} non-train rows.",
+                flush=True,
+            )
+        if has_soft_logits:
+            has_soft_logits = any(r.get("logits") is not None for r in t_map.values())
+        return t_map, teacher_vocab, has_soft_logits
 
     def _amp_ctx(self):
         if self.device == "cuda" and self.amp_dtype_str in {"fp16", "bf16"}:
@@ -472,29 +617,55 @@ class UltraLightBiLSTMModel(BaseVQAModel):
         pinfo = self.parameter_summary()
         print(f"[{self.model_name}] Params: {pinfo['params_total_m']}M total ({pinfo['est_size_mb']} MB fp32), vocab={len(self.tokenizer)}", flush=True)
 
-        teacher_map = self._load_teacher_map() if self.use_kd else {}
+        teacher_map, teacher_vocab, has_soft_logits = (
+            self._load_teacher_bundle(train_samples, val_samples) if self.use_kd else ({}, [], False)
+        )
         kd_mode = "off"
         ema_teacher: Optional[nn.Module] = None
         if self.use_kd:
-            if teacher_map:
+            if teacher_map and has_soft_logits:
+                kd_mode = "external_teacher_soft_kd"
+            elif teacher_map:
                 kd_mode = "external_teacher_hard_label"
             else:
                 kd_mode = "ema_self_kd"
                 ema_teacher = copy.deepcopy(self.net).eval()
                 for p in ema_teacher.parameters():
                     p.requires_grad = False
-        print(f"[{self.model_name}] evidence={self.use_evidence} | consistency={self.use_consistency} | kd_mode={kd_mode}", flush=True)
+        print(
+            f"[{self.model_name}] evidence={self.use_evidence} | density_count={self.use_density_count} "
+            f"| consistency={self.use_consistency} (decomp={self.use_decomposition_loss}, entail={self.use_entailment_loss}) "
+            f"| tail_alpha={self.tail_count_alpha} | log_w={self.log_count_weight} | kd_mode={kd_mode}",
+            flush=True,
+        )
+
+        # Compute training-only p75 count threshold for tail-weighted Huber (zero leakage!)
+        train_cnt_vals = [float(s.answer_num) for s in train_samples if s.is_counting and s.answer_num is not None]
+        tail_ref_p75 = max(1.0, float(np.percentile(train_cnt_vals, 75))) if train_cnt_vals else 5.0
+        img_flood_map = _build_image_flood_map(train_samples) if self.use_entailment_loss else {}
 
         tr_unique = len({(s.image_path or s.image_id) for s in train_samples})
         use_cache = self.cache_images_in_ram and tr_unique <= 4000
-        img_cache = (self._image_cache if self._image_cache is not None else {}) if use_cache else None
+        img_cache: Optional[Dict[str, Any]] = None
+        if use_cache:
+            img_cache = build_image_tensor_cache(
+                train_samples,
+                img_size=self.img_size,
+                cache=self._image_cache,
+                desc=f"[{self.model_name}] Cache train imgs",
+            )
+            self._image_cache = img_cache
+
         tr_ds = _UltraLightDataset(
             train_samples,
-            build_train_transform(self.img_size),
+            None if use_cache else build_train_transform(self.img_size),
             self.tokenizer,
             self.ans2idx,
-            teacher_map,
+            teacher_map=teacher_map,
+            teacher_vocab=teacher_vocab,
+            img_flood_map=img_flood_map,
             image_cache=img_cache,
+            img_size=self.img_size,
         )
         gen = torch.Generator().manual_seed(self.cfg.seed)
         # Keep num_workers=0 when caching images in RAM: eliminates Python 3.13 Colab
@@ -558,15 +729,21 @@ class UltraLightBiLSTMModel(BaseVQAModel):
             pbar = tqdm(tr_loader, desc=f"[{self.model_name}] Ep {ep}/{self.cfg.epochs}", leave=False)
             for batch in pbar:
                 pv = batch["pixel_values"].to(self.device, non_blocking=True)
+                if pv.dtype == torch.uint8:
+                    pv = gpu_batch_transform(pv, train=True)
                 ids = batch["input_ids"].to(self.device, non_blocking=True)
                 mask = batch["attention_mask"].to(self.device, non_blocking=True)
                 cls_t = batch["cls_target"].to(self.device, non_blocking=True)
                 num_t = batch["num_target"].to(self.device, non_blocking=True)
                 is_cnt = batch["is_counting"].to(self.device, non_blocking=True)
                 c_slot = batch["count_slot"].to(self.device, non_blocking=True)
+                img_is_fld = batch["img_is_flooded"].to(self.device, non_blocking=True)
                 t_cls = batch["teacher_cls"].to(self.device, non_blocking=True)
                 t_num = batch["teacher_num"].to(self.device, non_blocking=True)
                 t_conf = batch["teacher_conf"].to(self.device, non_blocking=True)
+                t_logits = batch["teacher_logits"].to(self.device, non_blocking=True)
+                t_logits_valid = batch["teacher_logits_valid"].to(self.device, non_blocking=True)
+                has_t_logits = batch["has_teacher_logits"].to(self.device, non_blocking=True)
 
                 optimizer.zero_grad(set_to_none=True)
                 with self._amp_ctx():
@@ -581,7 +758,35 @@ class UltraLightBiLSTMModel(BaseVQAModel):
                     for slot_id, head_key in ((0, "pred_total"), (1, "pred_flooded"), (2, "pred_non_flooded")):
                         sm = cnt_valid & (c_slot == slot_id)
                         if sm.any():
-                            loss = loss + 0.5 * F.smooth_l1_loss(out[head_key][sm], num_t[sm], beta=1.0)
+                            pred_s = out[head_key][sm]
+                            y_s = num_t[sm]
+                            per_err = F.smooth_l1_loss(pred_s, y_s, beta=self.count_beta, reduction="none")
+                            if self.tail_count_alpha > 0.0:
+                                w_tail = (
+                                    1.0
+                                    + self.tail_count_alpha * ((y_s - tail_ref_p75).clamp(min=0.0) / tail_ref_p75)
+                                ).clamp(max=self.tail_count_max_weight)
+                                cnt_loss = (per_err * w_tail).mean()
+                            else:
+                                cnt_loss = per_err.mean()
+                            if self.log_count_weight > 0.0:
+                                cnt_loss = cnt_loss + self.log_count_weight * F.smooth_l1_loss(
+                                    torch.log1p(pred_s), torch.log1p(y_s), beta=0.35
+                                )
+                            loss = loss + 0.5 * cnt_loss
+                            # Direct auxiliary supervision keeps spatial density map counting accurately
+                            if "density_counts" in out:
+                                d_err = F.smooth_l1_loss(
+                                    out["density_counts"][sm, slot_id], y_s, beta=self.count_beta, reduction="none"
+                                )
+                                if self.tail_count_alpha > 0.0:
+                                    w_tail_d = (
+                                        1.0
+                                        + self.tail_count_alpha * ((y_s - tail_ref_p75).clamp(min=0.0) / tail_ref_p75)
+                                    ).clamp(max=self.tail_count_max_weight)
+                                    loss = loss + 0.25 * (d_err * w_tail_d).mean()
+                                else:
+                                    loss = loss + 0.25 * d_err.mean()
 
                     if self.use_consistency:
                         cons_pen = (
@@ -589,6 +794,22 @@ class UltraLightBiLSTMModel(BaseVQAModel):
                             + F.relu(out["pred_non_flooded"] - out["pred_total"]).mean()
                         )
                         loss = loss + self.consistency_weight * cons_pen
+
+                    if self.use_decomposition_loss:
+                        decomp_pen = F.smooth_l1_loss(
+                            out["pred_flooded"] + out["pred_non_flooded"],
+                            out["pred_total"],
+                            beta=1.0,
+                        )
+                        loss = loss + self.decomposition_weight * decomp_pen
+
+                    if self.use_entailment_loss:
+                        no_fld_mask = img_is_fld == 0
+                        if no_fld_mask.any():
+                            zeros = torch.zeros_like(out["pred_flooded"][no_fld_mask])
+                            loss = loss + self.entailment_weight * F.smooth_l1_loss(
+                                out["pred_flooded"][no_fld_mask], zeros, beta=0.5
+                            )
 
                     if self.use_evidence:
                         if cls_valid.any():
@@ -602,18 +823,44 @@ class UltraLightBiLSTMModel(BaseVQAModel):
                                 is_corr_cnt = (out[head_key][sm].detach().round() == num_t[sm].round()).float()
                                 loss = loss + 0.1 * F.binary_cross_entropy_with_logits(out["conf_logit"][sm], is_corr_cnt)
 
-                    # Knowledge Distillation (external teacher hard pseudo-labels OR EMA self-KD soft KL)
-                    if kd_mode == "external_teacher_hard_label":
+                    # Knowledge Distillation: soft-logit KL, hard pseudo-label, or EMA self-KD
+                    if kd_mode == "external_teacher_soft_kd":
+                        sk_cls = cls_valid & (has_t_logits == 1)
+                        if sk_cls.any():
+                            T = self.kd_temp
+                            s_lg = out["logits"][sk_cls].float().masked_fill(~t_logits_valid[sk_cls], -1e4)
+                            t_lg = t_logits[sk_cls].float().masked_fill(~t_logits_valid[sk_cls], -1e4)
+                            log_p = F.log_softmax(s_lg / T, dim=-1)
+                            q_t = F.softmax(t_lg / T, dim=-1)
+                            loss = loss + self.kd_weight * (T * T) * F.kl_div(log_p, q_t, reduction="batchmean")
+                        tk_num = cnt_valid & (t_num >= 0)
+                        if self.kd_filter_counting:
+                            # Reliable-teacher filter: skip catastrophic tail under-counts so errors don't propagate!
+                            tol = torch.maximum(torch.full_like(num_t, 3.0), 0.4 * num_t)
+                            tk_num = tk_num & ((t_num - num_t).abs() <= tol)
+                        if tk_num.any():
+                            for slot_id, head_key in ((0, "pred_total"), (1, "pred_flooded"), (2, "pred_non_flooded")):
+                                sm = tk_num & (c_slot == slot_id)
+                                if sm.any():
+                                    loss = loss + 0.4 * self.kd_weight * F.smooth_l1_loss(
+                                        out[head_key][sm], t_num[sm], beta=self.count_beta
+                                    )
+                    elif kd_mode == "external_teacher_hard_label":
                         tk_cls = t_cls != -100
                         if tk_cls.any():
                             ce_t = F.cross_entropy(out["logits"][tk_cls], t_cls[tk_cls], reduction="none")
                             loss = loss + self.kd_weight * (ce_t * t_conf[tk_cls].clamp(min=0.1)).mean()
                         tk_num = (is_cnt == 1) & (t_num >= 0)
+                        if self.kd_filter_counting:
+                            tol = torch.maximum(torch.full_like(num_t, 3.0), 0.4 * num_t)
+                            tk_num = tk_num & (num_t >= 0) & ((t_num - num_t).abs() <= tol)
                         if tk_num.any():
                             for slot_id, head_key in ((0, "pred_total"), (1, "pred_flooded"), (2, "pred_non_flooded")):
                                 sm = tk_num & (c_slot == slot_id)
                                 if sm.any():
-                                    loss = loss + 0.5 * self.kd_weight * F.smooth_l1_loss(out[head_key][sm], t_num[sm], beta=1.0)
+                                    loss = loss + 0.5 * self.kd_weight * F.smooth_l1_loss(
+                                        out[head_key][sm], t_num[sm], beta=self.count_beta
+                                    )
                     elif kd_mode == "ema_self_kd" and ema_teacher is not None and ep >= 2:
                         with torch.no_grad():
                             tout = ema_teacher(pv, ids, mask)
@@ -626,7 +873,9 @@ class UltraLightBiLSTMModel(BaseVQAModel):
                             for slot_id, head_key in ((0, "pred_total"), (1, "pred_flooded"), (2, "pred_non_flooded")):
                                 sm = cnt_valid & (c_slot == slot_id)
                                 if sm.any():
-                                    loss = loss + 0.25 * self.kd_weight * F.smooth_l1_loss(out[head_key][sm], tout[head_key][sm].detach(), beta=1.0)
+                                    loss = loss + 0.25 * self.kd_weight * F.smooth_l1_loss(
+                                        out[head_key][sm], tout[head_key][sm].detach(), beta=self.count_beta
+                                    )
 
                 if loss.requires_grad:
                     prev_scale = scaler.get_scale() if scaler.is_enabled() else 1.0
@@ -687,6 +936,13 @@ class UltraLightBiLSTMModel(BaseVQAModel):
             "resumed_from_epoch": resumed_from,
             "best_val_acc": best_score,
             "kd_mode": kd_mode,
+            "density_count_enabled": self.use_density_count,
+            "decomposition_loss_enabled": self.use_decomposition_loss,
+            "entailment_loss_enabled": self.use_entailment_loss,
+            "tail_count_alpha": self.tail_count_alpha,
+            "tail_ref_p75": round(tail_ref_p75, 3),
+            "log_count_weight": self.log_count_weight,
+            "kd_filter_counting": self.kd_filter_counting,
             "count_clamp_enabled": bool(self.use_consistency and self.use_count_clamp),
             "vocab_size": len(self.tokenizer),
             "history": history,
@@ -703,8 +959,25 @@ class UltraLightBiLSTMModel(BaseVQAModel):
         self.net.eval()
 
         ev_unique = len({(s.image_path or s.image_id) for s in samples})
-        img_cache = self._image_cache if (self._image_cache is not None and ev_unique <= 4000) else None
-        ds = _UltraLightDataset(samples, self.eval_tf, self.tokenizer, self.ans2idx, image_cache=img_cache)
+        use_cache = self.cache_images_in_ram and ev_unique <= 4000
+        img_cache: Optional[Dict[str, Any]] = None
+        if use_cache:
+            img_cache = build_image_tensor_cache(
+                samples,
+                img_size=self.img_size,
+                cache=self._image_cache,
+                desc=f"[{self.model_name}] Cache eval imgs",
+            )
+            self._image_cache = img_cache
+
+        ds = _UltraLightDataset(
+            samples,
+            None if use_cache else self.eval_tf,
+            self.tokenizer,
+            self.ans2idx,
+            image_cache=img_cache,
+            img_size=self.img_size,
+        )
         loader = DataLoader(ds, batch_size=self.cfg.eval_batch_size, shuffle=False, num_workers=0)
         preds: List[Prediction] = []
         offset = 0
@@ -713,6 +986,8 @@ class UltraLightBiLSTMModel(BaseVQAModel):
         for batch in it:
             t0 = time.perf_counter()
             pv = batch["pixel_values"].to(self.device)
+            if pv.dtype == torch.uint8:
+                pv = gpu_batch_transform(pv, train=False)
             ids = batch["input_ids"].to(self.device)
             mask = batch["attention_mask"].to(self.device)
             with self._amp_ctx():
@@ -769,13 +1044,13 @@ class UltraLightBiLSTMModel(BaseVQAModel):
         t1 = time.perf_counter()
 
         with self._amp_ctx():
-            v, ev_stats = self.net.encode_vision(pv)
+            v, ev_stats, density_counts = self.net.encode_vision(pv)
             t = self.net.encode_text(ids, mask)
         _sync()
         t2 = time.perf_counter()
 
         with self._amp_ctx():
-            _ = self.net.fuse_and_predict(v, t, ev_stats)
+            _ = self.net.fuse_and_predict(v, t, ev_stats, density_counts)
         _sync()
         t3 = time.perf_counter()
 

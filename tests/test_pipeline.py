@@ -500,7 +500,48 @@ def test_ultra_light_bilstm_end_to_end_and_kd(tmp_path: Path):
     assert s_nc["train_info"]["count_clamp_enabled"] is False
     assert s_nc["eval_split"] == "test"
 
-    # 4. Evidence + Consistency + External Teacher KD (using teacher predictions.jsonl)
+    # 4a. [KD Guard] blocks accidentally passing TEST-split predictions.jsonl (zero leakage!)
+    cfg_leak = ExperimentConfig(
+        dataset_name="aifloodsense",
+        model_name="mobilenetv3_bilstm_evkd",
+        run_mode="train_and_eval",
+        use_cv=False,
+        exp_name="evkd_leak_guard_test",
+        local_dataset_dir=str(aifs_dir),
+        output_root=str(tmp_path / "out_ul"),
+        data_root=str(tmp_path / "data_ul"),
+        epochs=1,
+        batch_size=8,
+        eval_batch_size=8,
+        bootstrap_iters=20,
+        profile_warmup=1,
+        profile_iters=1,
+        save_plots=False,
+        save_env_freeze=False,
+        device="cpu",
+        model_overrides={"vision_type": "tiny_cnn", "pretrained": False, "teacher_preds_path": teacher_preds},
+    )
+    s_leak = run_experiment(cfg_leak)
+    assert s_leak["train_info"]["kd_mode"] == "ema_self_kd"
+
+    # 4b. Valid TRAIN-split hard-label teacher activates external_teacher_hard_label
+    from floodvqa.data.registry import load_dataset_bundle
+    from floodvqa.utils import save_jsonl
+
+    ul_bundle = load_dataset_bundle("aifloodsense", cfg1)
+    hard_teacher_file = tmp_path / "out_ul" / "train_hard_teacher.jsonl"
+    save_jsonl(
+        [
+            {
+                "sample_id": s.sample_id,
+                "pred_answer": s.answer,
+                "pred_num": s.answer_num,
+                "confidence": 0.9,
+            }
+            for s in ul_bundle.train
+        ],
+        hard_teacher_file,
+    )
     cfg_kd = ExperimentConfig(
         dataset_name="aifloodsense",
         model_name="mobilenetv3_bilstm_evkd",
@@ -519,7 +560,7 @@ def test_ultra_light_bilstm_end_to_end_and_kd(tmp_path: Path):
         save_plots=False,
         save_env_freeze=False,
         device="cpu",
-        model_overrides={"vision_type": "tiny_cnn", "pretrained": False, "teacher_preds_path": teacher_preds},
+        model_overrides={"vision_type": "tiny_cnn", "pretrained": False, "teacher_preds_path": str(hard_teacher_file)},
     )
     s_kd = run_experiment(cfg_kd)
     assert s_kd["train_info"]["kd_mode"] == "external_teacher_hard_label"
@@ -1053,3 +1094,192 @@ def test_notebook_json_is_valid():
             for ln in src.splitlines()
         ]
         compile("\n".join(clean_lines), f"cell_{i}", "exec")
+
+
+def test_v2_cache_density_tail_entail_and_soft_kd(tmp_path: Path):
+    """Verify uint8 RAM cache + GPU aug, density-map counting, tail/decomp/entail losses, and zero-leakage soft-KD."""
+    from floodvqa.data.transforms import gpu_batch_transform, pil_to_uint8_tensor
+    from floodvqa.models.fusion_baseline import FusionBaselineModel
+    from floodvqa.models.ultra_light import UltraLightVQANet
+    from floodvqa.runner import _discover_teacher_train_outputs
+
+    # 1. uint8 cache + GPU batch transform
+    img_path = _make_dummy_image(tmp_path / "t_img.jpg", size=(128, 96))
+    u8 = pil_to_uint8_tensor(Image.open(img_path), img_size=64)
+    assert u8.dtype == torch.uint8 and u8.shape == (3, 64, 64)
+    batch = torch.stack([u8, u8])
+    out_tr = gpu_batch_transform(batch, train=True)
+    out_ev = gpu_batch_transform(batch, train=False)
+    assert out_tr.shape == (2, 3, 64, 64) and torch.isfinite(out_tr).all()
+    assert out_ev.shape == (2, 3, 64, 64) and torch.isfinite(out_ev).all()
+    assert torch.allclose(out_ev[0], out_ev[1], atol=1e-6)
+
+    # 2. Spatial density-map head initialization stays small (no softplus 49x explosion)
+    net = UltraLightVQANet(
+        vocab_size=20, num_classes=6, vision_type="tiny_cnn", pretrained=False,
+        use_evidence=True, use_density_count=True,
+    ).eval()
+    with torch.no_grad():
+        dout = net(torch.randn(2, 3, 224, 224), torch.ones(2, 10, dtype=torch.long), torch.ones(2, 10, dtype=torch.long))
+    assert dout["density_counts"].shape == (2, 3)
+    assert (dout["density_counts"] >= 0.0).all()
+    assert dout["density_counts"].mean().item() < 10.0
+
+    # 3. Synthetic dataset with extreme tail counts + no-flood samples
+    aifs_dir = tmp_path / "aifs_v2"
+    rows = []
+    for i in range(12):
+        _make_dummy_image(aifs_dir / "images" / f"v_{i}.jpg", size=(224, 224), color=(i * 20 % 255, 80, 140))
+        flooded = "yes" if i % 3 != 0 else "no"
+        tot = 45 if i == 2 else (3 + (i % 5))
+        fld = (tot // 2) if flooded == "yes" else 0
+        rows.append(
+            {
+                "image": f"v_{i}.jpg",
+                "buildings": tot,
+                "flooded_buildings": fld,
+                "environment": "rural" if i % 2 == 0 else "urban/peri-urban",
+                "sky": "yes" if i % 2 == 0 else "no",
+                "flooded": flooded,
+                "split": "train" if i < 8 else "test",
+            }
+        )
+    pd.DataFrame(rows).to_csv(aifs_dir / "meta.csv", index=False)
+
+    # 4. Run V2 standalone (no teacher file yet -> graceful EMA self-KD fallback!)
+    cfg_v2 = ExperimentConfig(
+        dataset_name="aifloodsense",
+        model_name="mobilenetv3_bilstm_v2",
+        run_mode="train_and_eval",
+        use_cv=False,
+        local_dataset_dir=str(aifs_dir),
+        output_root=str(tmp_path / "out_v2"),
+        data_root=str(tmp_path / "data_v2"),
+        epochs=2,
+        batch_size=8,
+        eval_batch_size=8,
+        bootstrap_iters=30,
+        profile_warmup=1,
+        profile_iters=1,
+        save_plots=False,
+        save_env_freeze=False,
+        device="cpu",
+        model_overrides={"vision_type": "tiny_cnn", "pretrained": False},
+    )
+    s_v2 = run_experiment(cfg_v2)
+    assert s_v2["train_info"]["kd_mode"] == "ema_self_kd"
+    assert s_v2["train_info"]["density_count_enabled"] is True
+    assert s_v2["train_info"]["decomposition_loss_enabled"] is True
+    assert s_v2["train_info"]["entailment_loss_enabled"] is True
+    assert s_v2["train_info"]["tail_count_alpha"] == pytest.approx(0.6)
+    assert s_v2["efficiency"]["params_total_m"] < 5.0
+    assert s_v2["metrics"]["consistency"]["rule_flooded_le_total_rate"] == 1.0
+
+    # 5. Export zero-leakage teacher soft targets (with stub FusionBaselineModel) + verify leakage guard + auto-discovery
+    samples = _build_synthetic_samples(tmp_path)
+    tr_s = [s for s in samples if s.split == "train"]
+    va_s = [s for s in samples if s.split == "val"]
+
+    class _StubFusionNet(nn.Module):
+        def __init__(self, num_classes):
+            super().__init__()
+            self.p = nn.Parameter(torch.zeros(1))
+            self.num_classes = num_classes
+
+        def forward(self, pv, ids, mask):
+            b = pv.shape[0]
+            logits = torch.randn(b, self.num_classes)
+            cnt = torch.full((b,), 4.0)
+            return logits, cnt
+
+    class _StubHFTok:
+        def __call__(self, texts, padding=True, truncation=True, max_length=32, return_tensors="pt"):
+            ids = torch.ones((len(texts), 4), dtype=torch.long)
+            return {"input_ids": ids, "attention_mask": ids}
+
+    teacher_dir = tmp_path / "out_kd" / "aifloodsense__convnext_tiny_distilbert_mul__train_and_eval__s42"
+    teacher_dir.mkdir(parents=True, exist_ok=True)
+    fm = FusionBaselineModel(
+        "convnext_tiny_distilbert_mul",
+        {"img_size": 32, "dual_head": True},
+        ExperimentConfig(dataset_name="aifloodsense", model_name="convnext_tiny_distilbert_mul", eval_batch_size=8, device="cpu"),
+        "cpu",
+    )
+    fm._build_vocab(tr_s)
+    fm.tokenizer = _StubHFTok()
+    fm.eval_tf = None
+    fm.net = _StubFusionNet(len(fm.ans2idx))
+
+    # Leakage guard refuses val overlap
+    with pytest.raises(ValueError):
+        fm.export_train_soft_targets(tr_s + va_s, teacher_dir / "bad.jsonl", forbidden_image_ids={s.image_id for s in va_s})
+
+    # Clean export works for train split
+    t_file = fm.export_train_soft_targets(tr_s, teacher_dir / "teacher_train_outputs.jsonl", forbidden_image_ids={s.image_id for s in va_s})
+    assert t_file is not None and t_file.exists()
+    assert (teacher_dir / "teacher_train_meta.json").exists()
+
+    # Auto-discovery matches exact dataset/model/seed (and CV fold variant!)
+    cfg_disc = ExperimentConfig(
+        dataset_name="aifloodsense", model_name="mobilenetv3_bilstm_v2",
+        run_mode="train_and_eval", use_cv=False, seed=42, output_root=str(tmp_path / "out_kd"),
+    )
+    assert _discover_teacher_train_outputs(cfg_disc) == str(t_file)
+
+    cv_fold_file = tmp_path / "out_kd" / "aifloodsense_5fold__convnext_tiny_distilbert_mul__train_and_eval__s42" / "fold_2" / "teacher_train_outputs.jsonl"
+    cv_fold_file.parent.mkdir(parents=True, exist_ok=True)
+    cv_fold_file.write_text("", encoding="utf-8")
+    cfg_disc_cv = ExperimentConfig(
+        dataset_name="aifloodsense", model_name="mobilenetv3_bilstm_v2",
+        run_mode="train_and_eval", use_cv=True, n_folds=5, seed=42, output_root=str(tmp_path / "out_kd"),
+    )
+    assert _discover_teacher_train_outputs(cfg_disc_cv, fold_idx=2) == str(cv_fold_file)
+
+    # 6. Run V2 student directly against exported soft logits (external_teacher_soft_kd!)
+    # Also test UltraLight [KD Guard] drops non-train sample_ids cleanly
+    t_rows = [json.loads(ln) for ln in t_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    t_rows.append({"sample_id": "leaked_val_999", "logits": [0.0] * len(fm.ans2idx), "pred_answer": "yes", "confidence": 0.9})
+    from floodvqa.utils import save_jsonl
+    save_jsonl(t_rows, teacher_dir / "teacher_with_extra.jsonl")
+
+    from floodvqa.data.registry import load_dataset_bundle
+    aifs_v2_samples = load_dataset_bundle("aifloodsense", cfg_v2)
+    fm2 = FusionBaselineModel(
+        "convnext_tiny_distilbert_mul",
+        {"img_size": 32, "dual_head": True},
+        ExperimentConfig(dataset_name="aifloodsense", model_name="convnext_tiny_distilbert_mul", eval_batch_size=8, device="cpu"),
+        "cpu",
+    )
+    fm2._build_vocab(aifs_v2_samples.train)
+    fm2.tokenizer = _StubHFTok()
+    fm2.net = _StubFusionNet(len(fm2.ans2idx))
+    soft_dir = tmp_path / "soft_aifs"
+    soft_dir.mkdir(parents=True, exist_ok=True)
+    soft_path = fm2.export_train_soft_targets(
+        aifs_v2_samples.train,
+        soft_dir / "teacher_train_outputs.jsonl",
+        forbidden_image_ids={s.image_id for s in (aifs_v2_samples.val + aifs_v2_samples.test)},
+    )
+    cfg_v2_kd = ExperimentConfig(
+        dataset_name="aifloodsense",
+        model_name="mobilenetv3_bilstm_v2",
+        run_mode="train_and_eval",
+        use_cv=False,
+        exp_name="v2_soft_kd_smoke",
+        local_dataset_dir=str(aifs_dir),
+        output_root=str(tmp_path / "out_v2"),
+        data_root=str(tmp_path / "data_v2"),
+        epochs=2,
+        batch_size=8,
+        eval_batch_size=8,
+        bootstrap_iters=20,
+        profile_warmup=1,
+        profile_iters=1,
+        save_plots=False,
+        save_env_freeze=False,
+        device="cpu",
+        model_overrides={"vision_type": "tiny_cnn", "pretrained": False, "teacher_preds_path": str(soft_path)},
+    )
+    s_v2_kd = run_experiment(cfg_v2_kd)
+    assert s_v2_kd["train_info"]["kd_mode"] == "external_teacher_soft_kd"
+    assert s_v2_kd["train_info"]["kd_filter_counting"] is True

@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import time
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 
-from floodvqa.config import ExperimentConfig, resolve_config_recipe
+from floodvqa.config import ExperimentConfig, get_model_presets, resolve_config_recipe
 from floodvqa.data import build_integrity_report, load_dataset_bundle, make_kfold_bundles
 from floodvqa.eval import (
     aggregate_seed_summaries,
@@ -54,6 +54,39 @@ def _save_repro_snapshot(cfg: ExperimentConfig, out_dir: Path) -> None:
             pass
 
 
+def _discover_teacher_train_outputs(
+    cfg: ExperimentConfig,
+    fold_idx: Optional[int] = None,
+) -> Optional[str]:
+    """Auto-locate matching TRAIN-split soft targets for presets specifying `teacher_model`.
+
+    Strictly checks `teacher_train_outputs.jsonl` (never test `predictions.jsonl`).
+    """
+    if cfg.run_mode != "train_and_eval":
+        return None
+    preset = get_model_presets().get(cfg.model_name, {})
+    if cfg.model_overrides.get("teacher_preds_path") or preset.get("teacher_preds_path"):
+        return None
+    teacher_model = cfg.model_overrides.get("teacher_model") or preset.get("teacher_model")
+    if not teacher_model:
+        return None
+
+    ds_tag = cfg.dataset_name
+    if cfg.shared_subset_only:
+        ds_tag = f"{ds_tag}_shared"
+    if cfg.use_cv:
+        ds_tag = f"{ds_tag}_{cfg.n_folds}fold"
+
+    out_root = Path(cfg.output_root)
+    rel = (Path(f"fold_{fold_idx}") / "teacher_train_outputs.jsonl") if fold_idx is not None else Path("teacher_train_outputs.jsonl")
+
+    exact = out_root / f"{ds_tag}__{teacher_model}__train_and_eval__s{cfg.seed}" / rel
+    if exact.exists():
+        return str(exact)
+    matches = sorted(out_root.glob(f"{ds_tag}__{teacher_model}__train_and_eval__s*/{rel.as_posix()}"))
+    return str(matches[0]) if matches else None
+
+
 def _run_single_split(
     cfg: ExperimentConfig,
     train_samples,
@@ -62,12 +95,24 @@ def _run_single_split(
     dataset_meta: Dict[str, Any],
     out_dir: Path,
     device: str,
+    fold_idx: Optional[int] = None,
 ) -> Dict[str, Any]:
     t_start = time.perf_counter()
     # Assign isolated per-run/per-fold/per-seed resume dir unless explicitly provided
     run_cfg = ExperimentConfig(**cfg.to_dict())
+    run_cfg.model_overrides = dict(cfg.model_overrides)
     if run_cfg.resume_training and not run_cfg.resume_dir:
         run_cfg.resume_dir = str(out_dir / "_resume")
+
+    # Auto-discover matching zero-leakage teacher train soft targets (if teacher was run earlier)
+    auto_teacher = _discover_teacher_train_outputs(run_cfg, fold_idx=fold_idx)
+    if auto_teacher:
+        run_cfg.model_overrides["teacher_preds_path"] = auto_teacher
+        print(f"[KD Auto-Discover] Using zero-leakage train teacher targets: {auto_teacher}", flush=True)
+    elif run_cfg.run_mode == "train_and_eval" and get_model_presets().get(run_cfg.model_name, {}).get("teacher_model") and not run_cfg.model_overrides.get("teacher_preds_path"):
+        t_name = get_model_presets()[run_cfg.model_name]["teacher_model"]
+        print(f"[KD Auto-Discover] No teacher_train_outputs.jsonl found for `{t_name}`; using EMA self-KD fallback.", flush=True)
+
     _save_repro_snapshot(run_cfg, out_dir)
     model = build_model(run_cfg, device=device)
 
@@ -82,6 +127,15 @@ def _run_single_split(
             ckpt_dir = out_dir / "checkpoint"
             model.save_checkpoint(str(ckpt_dir))
             train_info["checkpoint_dir"] = str(ckpt_dir)
+        if hasattr(model, "export_train_soft_targets"):
+            forbidden_imgs = {s.image_id for s in (val_samples + test_samples)}
+            t_out = model.export_train_soft_targets(
+                train_samples,
+                out_dir / "teacher_train_outputs.jsonl",
+                forbidden_image_ids=forbidden_imgs,
+            )
+            if t_out is not None:
+                train_info["teacher_train_outputs"] = str(t_out)
     elif cfg.run_mode == "zero_shot" and model.preset.get("backend") == "majority":
         train_info = model.fit(train_samples, val_samples)
 
@@ -152,12 +206,19 @@ def _run_single_split(
 def run_experiment(cfg: ExperimentConfig) -> Dict[str, Any]:
     """Execute full end-to-end benchmark: download -> validate -> train/eval -> profile -> stats -> tables -> plots."""
     cfg = resolve_config_recipe(cfg)
-    print(
-        f"[Recipe] {cfg.model_name} on {cfg.dataset_name} (use_cv={cfg.use_cv}, n_folds={cfg.n_folds}) -> "
-        f"epochs={cfg.epochs}, batch_size={cfg.batch_size}, eval_batch_size={cfg.eval_batch_size}, "
-        f"grad_accum={cfg.grad_accum_steps}, lr={cfg.lr} | {cfg.recipe_source}",
-        flush=True,
-    )
+    if cfg.run_mode == "zero_shot":
+        print(
+            f"[Recipe] {cfg.model_name} on {cfg.dataset_name} (use_cv={cfg.use_cv}, n_folds={cfg.n_folds}) -> "
+            f"zero_shot (no training), eval_batch_size={cfg.eval_batch_size}",
+            flush=True,
+        )
+    else:
+        print(
+            f"[Recipe] {cfg.model_name} on {cfg.dataset_name} (use_cv={cfg.use_cv}, n_folds={cfg.n_folds}) -> "
+            f"epochs={cfg.epochs}, batch_size={cfg.batch_size}, eval_batch_size={cfg.eval_batch_size}, "
+            f"grad_accum={cfg.grad_accum_steps}, lr={cfg.lr} | {cfg.recipe_source}",
+            flush=True,
+        )
     # Optional multi-seed loop (mean ± std across seeds!)
     if cfg.seeds and len(cfg.seeds) > 1:
         seed_summaries: List[Dict[str, Any]] = []
@@ -198,7 +259,7 @@ def run_experiment(cfg: ExperimentConfig) -> Dict[str, Any]:
                 fs = load_json(existing_sum)
                 print(f"[Resume] Fold {fi + 1}/{cfg.n_folds} already completed (acc={fs['metrics']['overall_accuracy']*100:.2f}%), skipping.", flush=True)
             else:
-                fs = _run_single_split(cfg, fb.train, fb.val, fb.test, fb.metadata, fdir, device)
+                fs = _run_single_split(cfg, fb.train, fb.val, fb.test, fb.metadata, fdir, device, fold_idx=fi)
             fold_summaries.append(fs)
         agg = aggregate_seed_summaries(fold_summaries)
         cv_summary = {
