@@ -113,17 +113,18 @@ models:
     use_density_count: true
     use_consistency: true
     use_count_clamp: true
-    consistency_weight: 0.25
+    consistency_weight: 0.15
     use_decomposition_loss: true
-    decomposition_weight: 0.15
+    decomposition_weight: 0.10
     use_entailment_loss: true
-    entailment_weight: 0.25
-    tail_count_alpha: 0.6
-    tail_count_max_weight: 3.0
-    log_count_weight: 0.2
+    entailment_weight: 0.15
+    normalize_count_loss: true
+    tail_count_alpha: 0.35
+    tail_count_max_weight: 2.0
+    log_count_weight: 0.35
     count_beta: 1.0
     use_kd: true
-    kd_weight: 0.35
+    kd_weight: 0.30
     kd_temp: 2.0
     kd_filter_counting: true
     ema_decay: 0.995
@@ -136,7 +137,7 @@ models:
     lstm_layers: 1
     dropout: 0.2
     edge_friendly: true
-    reference: "Proposed V2: 7x7 spatial density-map count + p75 tail-weighted Huber + decomposition/entailment consistency + reliable-teacher-filtered soft-logit KD"
+    reference: "Proposed V2: 7x7 spatial density-map count + train-p75 scale-normalized tail Huber + decomposition/entailment consistency + reliable-teacher-filtered soft-logit KD"
     recommended_recipe:
       epochs: 40
       batch_size: 32

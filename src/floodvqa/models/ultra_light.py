@@ -491,6 +491,7 @@ class UltraLightBiLSTMModel(BaseVQAModel):
         self.tail_count_max_weight = float(preset.get("tail_count_max_weight", 3.0))
         self.log_count_weight = float(preset.get("log_count_weight", 0.0))
         self.count_beta = float(preset.get("count_beta", 1.0))
+        self.normalize_count_loss = bool(preset.get("normalize_count_loss", False))
         self.use_kd = bool(preset.get("use_kd", False))
         self.kd_weight = float(preset.get("kd_weight", 0.3))
         self.kd_temp = float(preset.get("kd_temp", 2.0))
@@ -632,17 +633,18 @@ class UltraLightBiLSTMModel(BaseVQAModel):
                 ema_teacher = copy.deepcopy(self.net).eval()
                 for p in ema_teacher.parameters():
                     p.requires_grad = False
+        # Compute training-only p75 count threshold for tail-weighted Huber & scale normalization (zero leakage!)
+        train_cnt_vals = [float(s.answer_num) for s in train_samples if s.is_counting and s.answer_num is not None]
+        tail_ref_p75 = max(1.0, float(np.percentile(train_cnt_vals, 75))) if train_cnt_vals else 5.0
+        cnt_scale = max(1.0, tail_ref_p75 / 4.0) if self.normalize_count_loss else 1.0
+        img_flood_map = _build_image_flood_map(train_samples) if self.use_entailment_loss else {}
         print(
             f"[{self.model_name}] evidence={self.use_evidence} | density_count={self.use_density_count} "
             f"| consistency={self.use_consistency} (decomp={self.use_decomposition_loss}, entail={self.use_entailment_loss}) "
-            f"| tail_alpha={self.tail_count_alpha} | log_w={self.log_count_weight} | kd_mode={kd_mode}",
+            f"| tail_alpha={self.tail_count_alpha} (max_w={self.tail_count_max_weight}) | log_w={self.log_count_weight} "
+            f"| norm_cnt={self.normalize_count_loss} (p75={tail_ref_p75:.2f}, scale={cnt_scale:.2f}) | kd_mode={kd_mode}",
             flush=True,
         )
-
-        # Compute training-only p75 count threshold for tail-weighted Huber (zero leakage!)
-        train_cnt_vals = [float(s.answer_num) for s in train_samples if s.is_counting and s.answer_num is not None]
-        tail_ref_p75 = max(1.0, float(np.percentile(train_cnt_vals, 75))) if train_cnt_vals else 5.0
-        img_flood_map = _build_image_flood_map(train_samples) if self.use_entailment_loss else {}
 
         tr_unique = len({(s.image_path or s.image_id) for s in train_samples})
         use_cache = self.cache_images_in_ram and tr_unique <= 4000
@@ -724,6 +726,8 @@ class UltraLightBiLSTMModel(BaseVQAModel):
             t0 = time.perf_counter()
             self.net.train()
             running_loss = 0.0
+            running_ce = 0.0
+            running_cnt = 0.0
             n_batches = 0
 
             pbar = tqdm(tr_loader, desc=f"[{self.model_name}] Ep {ep}/{self.cfg.epochs}", leave=False)
@@ -749,51 +753,102 @@ class UltraLightBiLSTMModel(BaseVQAModel):
                 with self._amp_ctx():
                     out = self.net(pv, ids, mask)
                     loss = torch.tensor(0.0, device=self.device)
+                    ce_term = torch.tensor(0.0, device=self.device)
+                    cnt_term = torch.tensor(0.0, device=self.device)
 
                     cls_valid = cls_t != -100
                     if cls_valid.any():
-                        loss = loss + F.cross_entropy(out["logits"], cls_t, ignore_index=-100)
+                        ce_term = F.cross_entropy(out["logits"], cls_t, ignore_index=-100)
+                        loss = loss + ce_term
 
                     cnt_valid = (is_cnt == 1) & (num_t >= 0)
-                    for slot_id, head_key in ((0, "pred_total"), (1, "pred_flooded"), (2, "pred_non_flooded")):
-                        sm = cnt_valid & (c_slot == slot_id)
-                        if sm.any():
-                            pred_s = out[head_key][sm]
-                            y_s = num_t[sm]
-                            per_err = F.smooth_l1_loss(pred_s, y_s, beta=self.count_beta, reduction="none")
-                            if self.tail_count_alpha > 0.0:
-                                w_tail = (
-                                    1.0
-                                    + self.tail_count_alpha * ((y_s - tail_ref_p75).clamp(min=0.0) / tail_ref_p75)
-                                ).clamp(max=self.tail_count_max_weight)
-                                cnt_loss = (per_err * w_tail).mean()
-                            else:
-                                cnt_loss = per_err.mean()
-                            if self.log_count_weight > 0.0:
-                                cnt_loss = cnt_loss + self.log_count_weight * F.smooth_l1_loss(
-                                    torch.log1p(pred_s), torch.log1p(y_s), beta=0.35
-                                )
-                            loss = loss + 0.5 * cnt_loss
-                            # Direct auxiliary supervision keeps spatial density map counting accurately
+                    if cnt_valid.any():
+                        if self.normalize_count_loss:
+                            # Sample-averaged across active counting slots & normalized by train p75 scale
+                            # (prevents 3-slot summation & high-range counting gradients from drowning CE!)
+                            num_sum = torch.tensor(0.0, device=self.device)
+                            dens_sum = torch.tensor(0.0, device=self.device)
+                            log_sum = torch.tensor(0.0, device=self.device)
+                            total_cnt_n = 0
+                            for slot_id, head_key in ((0, "pred_total"), (1, "pred_flooded"), (2, "pred_non_flooded")):
+                                sm = cnt_valid & (c_slot == slot_id)
+                                if sm.any():
+                                    n_sm = int(sm.sum().item())
+                                    total_cnt_n += n_sm
+                                    pred_s = out[head_key][sm]
+                                    y_s = num_t[sm]
+                                    per_err = F.smooth_l1_loss(pred_s, y_s, beta=self.count_beta, reduction="none")
+                                    if self.tail_count_alpha > 0.0:
+                                        w_tail = (
+                                            1.0
+                                            + self.tail_count_alpha * ((y_s - tail_ref_p75).clamp(min=0.0) / tail_ref_p75)
+                                        ).clamp(max=self.tail_count_max_weight)
+                                        num_sum = num_sum + (per_err * w_tail).sum()
+                                    else:
+                                        num_sum = num_sum + per_err.sum()
+                                    if self.log_count_weight > 0.0:
+                                        log_sum = log_sum + F.smooth_l1_loss(
+                                            torch.log1p(pred_s), torch.log1p(y_s), beta=0.35, reduction="sum"
+                                        )
+                                    if "density_counts" in out:
+                                        d_err = F.smooth_l1_loss(
+                                            out["density_counts"][sm, slot_id], y_s, beta=self.count_beta, reduction="none"
+                                        )
+                                        if self.tail_count_alpha > 0.0:
+                                            w_tail_d = (
+                                                1.0
+                                                + self.tail_count_alpha * ((y_s - tail_ref_p75).clamp(min=0.0) / tail_ref_p75)
+                                            ).clamp(max=self.tail_count_max_weight)
+                                            dens_sum = dens_sum + (d_err * w_tail_d).sum()
+                                        else:
+                                            dens_sum = dens_sum + d_err.sum()
+                            denom = float(max(1, total_cnt_n))
+                            cnt_term = 0.5 * (num_sum / denom) / cnt_scale
                             if "density_counts" in out:
-                                d_err = F.smooth_l1_loss(
-                                    out["density_counts"][sm, slot_id], y_s, beta=self.count_beta, reduction="none"
-                                )
-                                if self.tail_count_alpha > 0.0:
-                                    w_tail_d = (
-                                        1.0
-                                        + self.tail_count_alpha * ((y_s - tail_ref_p75).clamp(min=0.0) / tail_ref_p75)
-                                    ).clamp(max=self.tail_count_max_weight)
-                                    loss = loss + 0.25 * (d_err * w_tail_d).mean()
-                                else:
-                                    loss = loss + 0.25 * d_err.mean()
+                                cnt_term = cnt_term + 0.25 * (dens_sum / denom) / cnt_scale
+                            if self.log_count_weight > 0.0:
+                                cnt_term = cnt_term + self.log_count_weight * (log_sum / denom)
+                            loss = loss + cnt_term
+                        else:
+                            for slot_id, head_key in ((0, "pred_total"), (1, "pred_flooded"), (2, "pred_non_flooded")):
+                                sm = cnt_valid & (c_slot == slot_id)
+                                if sm.any():
+                                    pred_s = out[head_key][sm]
+                                    y_s = num_t[sm]
+                                    per_err = F.smooth_l1_loss(pred_s, y_s, beta=self.count_beta, reduction="none")
+                                    if self.tail_count_alpha > 0.0:
+                                        w_tail = (
+                                            1.0
+                                            + self.tail_count_alpha * ((y_s - tail_ref_p75).clamp(min=0.0) / tail_ref_p75)
+                                        ).clamp(max=self.tail_count_max_weight)
+                                        cnt_loss = (per_err * w_tail).mean()
+                                    else:
+                                        cnt_loss = per_err.mean()
+                                    if self.log_count_weight > 0.0:
+                                        cnt_loss = cnt_loss + self.log_count_weight * F.smooth_l1_loss(
+                                            torch.log1p(pred_s), torch.log1p(y_s), beta=0.35
+                                        )
+                                    cnt_term = cnt_term + 0.5 * cnt_loss
+                                    if "density_counts" in out:
+                                        d_err = F.smooth_l1_loss(
+                                            out["density_counts"][sm, slot_id], y_s, beta=self.count_beta, reduction="none"
+                                        )
+                                        if self.tail_count_alpha > 0.0:
+                                            w_tail_d = (
+                                                1.0
+                                                + self.tail_count_alpha * ((y_s - tail_ref_p75).clamp(min=0.0) / tail_ref_p75)
+                                            ).clamp(max=self.tail_count_max_weight)
+                                            cnt_term = cnt_term + 0.25 * (d_err * w_tail_d).mean()
+                                        else:
+                                            cnt_term = cnt_term + 0.25 * d_err.mean()
+                            loss = loss + cnt_term
 
                     if self.use_consistency:
                         cons_pen = (
                             F.relu(out["pred_flooded"] - out["pred_total"]).mean()
                             + F.relu(out["pred_non_flooded"] - out["pred_total"]).mean()
                         )
-                        loss = loss + self.consistency_weight * cons_pen
+                        loss = loss + (self.consistency_weight / cnt_scale) * cons_pen
 
                     if self.use_decomposition_loss:
                         decomp_pen = F.smooth_l1_loss(
@@ -801,13 +856,13 @@ class UltraLightBiLSTMModel(BaseVQAModel):
                             out["pred_total"],
                             beta=1.0,
                         )
-                        loss = loss + self.decomposition_weight * decomp_pen
+                        loss = loss + (self.decomposition_weight / cnt_scale) * decomp_pen
 
                     if self.use_entailment_loss:
                         no_fld_mask = img_is_fld == 0
                         if no_fld_mask.any():
                             zeros = torch.zeros_like(out["pred_flooded"][no_fld_mask])
-                            loss = loss + self.entailment_weight * F.smooth_l1_loss(
+                            loss = loss + (self.entailment_weight / cnt_scale) * F.smooth_l1_loss(
                                 out["pred_flooded"][no_fld_mask], zeros, beta=0.5
                             )
 
@@ -839,12 +894,16 @@ class UltraLightBiLSTMModel(BaseVQAModel):
                             tol = torch.maximum(torch.full_like(num_t, 3.0), 0.4 * num_t)
                             tk_num = tk_num & ((t_num - num_t).abs() <= tol)
                         if tk_num.any():
+                            kd_cnt_sum = torch.tensor(0.0, device=self.device)
+                            kd_cnt_n = 0
                             for slot_id, head_key in ((0, "pred_total"), (1, "pred_flooded"), (2, "pred_non_flooded")):
                                 sm = tk_num & (c_slot == slot_id)
                                 if sm.any():
-                                    loss = loss + 0.4 * self.kd_weight * F.smooth_l1_loss(
-                                        out[head_key][sm], t_num[sm], beta=self.count_beta
+                                    kd_cnt_n += int(sm.sum().item())
+                                    kd_cnt_sum = kd_cnt_sum + F.smooth_l1_loss(
+                                        out[head_key][sm], t_num[sm], beta=self.count_beta, reduction="sum"
                                     )
+                            loss = loss + (0.4 * self.kd_weight / cnt_scale) * (kd_cnt_sum / float(max(1, kd_cnt_n)))
                     elif kd_mode == "external_teacher_hard_label":
                         tk_cls = t_cls != -100
                         if tk_cls.any():
@@ -858,7 +917,7 @@ class UltraLightBiLSTMModel(BaseVQAModel):
                             for slot_id, head_key in ((0, "pred_total"), (1, "pred_flooded"), (2, "pred_non_flooded")):
                                 sm = tk_num & (c_slot == slot_id)
                                 if sm.any():
-                                    loss = loss + 0.5 * self.kd_weight * F.smooth_l1_loss(
+                                    loss = loss + (0.5 * self.kd_weight / cnt_scale) * F.smooth_l1_loss(
                                         out[head_key][sm], t_num[sm], beta=self.count_beta
                                     )
                     elif kd_mode == "ema_self_kd" and ema_teacher is not None and ep >= 2:
@@ -873,7 +932,7 @@ class UltraLightBiLSTMModel(BaseVQAModel):
                             for slot_id, head_key in ((0, "pred_total"), (1, "pred_flooded"), (2, "pred_non_flooded")):
                                 sm = cnt_valid & (c_slot == slot_id)
                                 if sm.any():
-                                    loss = loss + 0.25 * self.kd_weight * F.smooth_l1_loss(
+                                    loss = loss + (0.25 * self.kd_weight / cnt_scale) * F.smooth_l1_loss(
                                         out[head_key][sm], tout[head_key][sm].detach(), beta=self.count_beta
                                     )
 
@@ -889,12 +948,16 @@ class UltraLightBiLSTMModel(BaseVQAModel):
                 if ema_teacher is not None:
                     self._update_ema(ema_teacher)
                 running_loss += float(loss.detach().cpu())
+                running_ce += float(ce_term.detach().cpu())
+                running_cnt += float(cnt_term.detach().cpu())
                 n_batches += 1
                 pbar.set_postfix(loss=f"{running_loss / n_batches:.4f}")
 
             ep_info: Dict[str, Any] = {
                 "epoch": ep,
                 "train_loss": round(running_loss / max(1, n_batches), 5),
+                "ce": round(running_ce / max(1, n_batches), 4),
+                "cnt": round(running_cnt / max(1, n_batches), 4),
                 "epoch_sec": round(time.perf_counter() - t0, 2),
             }
             if val_samples:
@@ -941,6 +1004,8 @@ class UltraLightBiLSTMModel(BaseVQAModel):
             "entailment_loss_enabled": self.use_entailment_loss,
             "tail_count_alpha": self.tail_count_alpha,
             "tail_ref_p75": round(tail_ref_p75, 3),
+            "normalize_count_loss": self.normalize_count_loss,
+            "count_scale": round(cnt_scale, 3),
             "log_count_weight": self.log_count_weight,
             "kd_filter_counting": self.kd_filter_counting,
             "count_clamp_enabled": bool(self.use_consistency and self.use_count_clamp),

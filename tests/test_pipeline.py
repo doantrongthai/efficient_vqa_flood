@@ -1171,7 +1171,10 @@ def test_v2_cache_density_tail_entail_and_soft_kd(tmp_path: Path):
     assert s_v2["train_info"]["density_count_enabled"] is True
     assert s_v2["train_info"]["decomposition_loss_enabled"] is True
     assert s_v2["train_info"]["entailment_loss_enabled"] is True
-    assert s_v2["train_info"]["tail_count_alpha"] == pytest.approx(0.6)
+    assert s_v2["train_info"]["tail_count_alpha"] == pytest.approx(0.35)
+    assert s_v2["train_info"]["normalize_count_loss"] is True
+    assert s_v2["train_info"]["count_scale"] >= 1.0
+    assert "ce" in s_v2["train_info"]["history"][0] and "cnt" in s_v2["train_info"]["history"][0]
     assert s_v2["efficiency"]["params_total_m"] < 5.0
     assert s_v2["metrics"]["consistency"]["rule_flooded_le_total_rate"] == 1.0
 
