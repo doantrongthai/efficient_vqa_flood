@@ -1061,6 +1061,19 @@ def test_resume_continue_training(tmp_path: Path):
     assert s4_again["train_info"]["resumed_from_epoch"] == 4
     assert len(s4_again["train_info"]["history"]) == 4
 
+    # Corrupt / 0-byte primary epoch_state.pt (e.g., Colab Drive FUSE disconnect) falls back to .bak, then None
+    from floodvqa.utils import atomic_torch_save, load_resume_checkpoint
+
+    rdir = tmp_path / "corrupt_resume"
+    rfile = rdir / "epoch_state.pt"
+    atomic_torch_save({"epoch": 1}, rfile)
+    atomic_torch_save({"epoch": 2}, rfile)  # rotates epoch 1 -> .bak
+    assert load_resume_checkpoint(rdir)["epoch"] == 2
+    rfile.write_bytes(b"")  # simulate truncated 0-byte Drive flush
+    assert load_resume_checkpoint(rdir)["epoch"] == 1
+    (rdir / "epoch_state.pt.bak").write_bytes(b"corrupt")
+    assert load_resume_checkpoint(rdir) is None
+
     # Verify plot_training_curve handles generative VLM `val_acc_subset`
     curve_dir = tmp_path / "curve_out"
     curve_dir.mkdir(parents=True, exist_ok=True)

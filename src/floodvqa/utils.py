@@ -129,27 +129,46 @@ def save_json(obj: Any, path: str | Path, indent: int = 2) -> Path:
 
 
 def atomic_torch_save(obj: Any, path: str | Path) -> Path:
-    """Write a PyTorch checkpoint atomically so disconnects never corrupt the previous epoch."""
+    """Write a PyTorch checkpoint atomically with fsync and O(1) .bak rotation (safe on Colab Drive FUSE)."""
     import torch
 
     p = Path(path)
     ensure_dir(p.parent)
     tmp = p.with_name(p.name + ".tmp")
-    torch.save(obj, tmp)
+    bak = p.with_name(p.name + ".bak")
+    with tmp.open("wb") as f:
+        torch.save(obj, f)
+        f.flush()
+        os.fsync(f.fileno())
+    if p.exists():
+        try:
+            if p.stat().st_size > 0:
+                os.replace(p, bak)
+        except OSError:
+            pass
     os.replace(tmp, p)
     return p
 
 
 def load_resume_checkpoint(resume_dir: Optional[str | Path], device: str = "cpu") -> Optional[Dict[str, Any]]:
-    """Load `<resume_dir>/epoch_state.pt` if present, else return None."""
+    """Load `<resume_dir>/epoch_state.pt`, falling back to `.bak` or fresh start if empty/corrupt."""
     if not resume_dir:
         return None
-    p = Path(resume_dir) / "epoch_state.pt"
-    if not p.exists():
-        return None
+    import pickle
+    import zipfile
     import torch
 
-    return torch.load(p, map_location="cpu", weights_only=False)
+    base = Path(resume_dir)
+    for cand in (base / "epoch_state.pt", base / "epoch_state.pt.bak"):
+        if not cand.exists():
+            continue
+        try:
+            if cand.stat().st_size == 0:
+                raise EOFError("0-byte file")
+            return torch.load(cand, map_location="cpu", weights_only=False)
+        except (EOFError, RuntimeError, OSError, pickle.UnpicklingError, zipfile.BadZipFile) as exc:
+            print(f"[Resume WARNING] Corrupt/incomplete checkpoint {cand} ({type(exc).__name__}: {exc}); ignoring.", flush=True)
+    return None
 
 
 def load_json(path: str | Path) -> Any:
