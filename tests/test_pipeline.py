@@ -1299,3 +1299,125 @@ def test_v2_cache_density_tail_entail_and_soft_kd(tmp_path: Path):
     s_v2_kd = run_experiment(cfg_v2_kd)
     assert s_v2_kd["train_info"]["kd_mode"] == "external_teacher_soft_kd"
     assert s_v2_kd["train_info"]["kd_filter_counting"] is True
+
+
+def test_edge_single_stage_directions_a_to_e(tmp_path: Path):
+    """Verify ALL 5 single-stage (no-KD) Edge VQA directions (A-E) + full combo offline."""
+    from floodvqa.models.edge_single_stage import EdgeSingleStageNet
+
+    ms = get_model_presets()
+    expected_presets = (
+        "edge_ss_a_decomp",
+        "edge_ss_b_hurdle_dfl",
+        "edge_ss_c_cross_attn",
+        "edge_ss_d_mnv4_kendall",
+        "edge_ss_e_multiq",
+        "edge_ss_full_mv3",
+        "edge_ss_full_mnv4",
+        "edge_ss_full_cnx_atto",
+        "edge_ss_full_repvit",
+    )
+    for name in expected_presets:
+        assert name in ms, f"Missing preset {name}"
+        assert ms[name]["backend"] == "edge_ss"
+    assert "edge_ss" in list_registered_backends()
+
+    # 1. Exact algebraic conservation (total == flooded + non_flooded) & sane init on 14x14 grid
+    net_full = EdgeSingleStageNet(
+        vocab_size=24, num_classes=6, vision_backbone="tiny_cnn", pretrained=False,
+        max_count_bin=40, has_slot2_train=False,
+        use_evidence=True, use_algebraic_density=True, use_hurdle_gate=True,
+        use_dfl_head=True, use_cross_attn=True, use_kendall_loss=True,
+    ).eval()
+    with torch.no_grad():
+        pv = torch.randn(2, 3, 224, 224)
+        ids = torch.ones(5, 8, dtype=torch.long)
+        mask = torch.ones(5, 8, dtype=torch.long)
+        img_idx = torch.tensor([0, 0, 0, 1, 1], dtype=torch.long)
+        cache = net_full.encode_image_cache(pv)
+        out_mq = net_full.predict_from_image_cache(cache, ids, mask, img_indices=img_idx)
+    assert out_mq["pred_total"].shape == (5,)
+    assert out_mq["alg_counts"].shape == (5, 2)
+    assert out_mq["hurdle_logits"].shape == (5, 3)
+    assert out_mq["dfl_logits"][0].shape == (5, 41)
+    assert torch.allclose(out_mq["pred_total"], out_mq["pred_flooded"] + out_mq["pred_non_flooded"], atol=1e-5)
+    assert out_mq["pred_total"].mean().item() < 15.0  # no 196x softplus explosion!
+
+    # 2. End-to-end synthetic AIFloodSense (no slot-2 non_flooded questions!)
+    aifs_dir = tmp_path / "aifs_ss"
+    rows = []
+    for i in range(10):
+        _make_dummy_image(aifs_dir / "images" / f"s_{i}.jpg", size=(224, 224), color=(i * 23 % 255, 90, 130))
+        flooded = "yes" if i % 2 == 0 else "no"
+        tot = 0 if i == 1 else (3 + i * 3)
+        fld = (tot // 2) if (flooded == "yes" and tot > 0) else 0
+        rows.append(
+            {
+                "image": f"s_{i}.jpg",
+                "buildings": tot,
+                "flooded_buildings": fld,
+                "environment": "rural" if i % 2 == 0 else "urban/peri-urban",
+                "sky": "yes" if i % 3 == 0 else "no",
+                "flooded": flooded,
+                "split": "train" if i < 7 else "test",
+            }
+        )
+    pd.DataFrame(rows).to_csv(aifs_dir / "meta.csv", index=False)
+
+    last_ckpt = None
+    last_acc = None
+    for preset_name in ("edge_ss_a_decomp", "edge_ss_b_hurdle_dfl", "edge_ss_c_cross_attn", "edge_ss_d_mnv4_kendall", "edge_ss_e_multiq", "edge_ss_full_cnx_atto"):
+        cfg_ss = ExperimentConfig(
+            dataset_name="aifloodsense",
+            model_name=preset_name,
+            run_mode="train_and_eval",
+            use_cv=False,
+            exp_name=f"ss_{preset_name}",
+            local_dataset_dir=str(aifs_dir),
+            output_root=str(tmp_path / "out_ss"),
+            data_root=str(tmp_path / "data_ss"),
+            epochs=2,
+            batch_size=8,
+            eval_batch_size=8,
+            bootstrap_iters=20,
+            profile_warmup=1,
+            profile_iters=1,
+            save_checkpoint=(preset_name == "edge_ss_full_cnx_atto"),
+            save_plots=False,
+            save_env_freeze=False,
+            device="cpu",
+            model_overrides={"vision_backbone": "tiny_cnn", "pretrained": False},
+        )
+        s = run_experiment(cfg_ss)
+        assert s["train_info"]["kd_mode"] == "off_single_stage"
+        assert s["efficiency"]["params_total_m"] < 5.0
+        if preset_name in ("edge_ss_a_decomp", "edge_ss_full_cnx_atto"):
+            assert s["metrics"]["consistency"]["rule_flooded_le_total_rate"] == 1.0
+        if preset_name in ("edge_ss_d_mnv4_kendall", "edge_ss_full_cnx_atto"):
+            assert "kw" in s["train_info"]["history"][-1]
+        if preset_name == "edge_ss_full_cnx_atto":
+            last_ckpt = s["train_info"]["checkpoint_dir"]
+            last_acc = s["metrics"]["overall_accuracy"]
+
+    # 3. Checkpoint reload round-trip on full multi-Q model
+    cfg_reload = ExperimentConfig(
+        dataset_name="aifloodsense",
+        model_name="edge_ss_full_cnx_atto",
+        run_mode="eval_only",
+        use_cv=False,
+        exp_name="ss_reload_check",
+        checkpoint_path=last_ckpt,
+        local_dataset_dir=str(aifs_dir),
+        output_root=str(tmp_path / "out_ss"),
+        data_root=str(tmp_path / "data_ss"),
+        eval_batch_size=8,
+        bootstrap_iters=20,
+        profile_warmup=1,
+        profile_iters=1,
+        save_plots=False,
+        save_env_freeze=False,
+        device="cpu",
+        model_overrides={"vision_backbone": "tiny_cnn", "pretrained": False},
+    )
+    sr = run_experiment(cfg_reload)
+    assert sr["metrics"]["overall_accuracy"] == last_acc

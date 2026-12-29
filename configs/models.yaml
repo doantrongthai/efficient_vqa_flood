@@ -146,6 +146,282 @@ models:
       lr: 3.0e-4
       source: "Ultra-light V2 matched budget (40 ep, bs=32, AdamW lr=3e-4; RAM uint8 cache + GPU batch aug)"
 
+  # --- Tier 2B: Single-Stage Lightweight Edge VQA (NO distillation, train once, Directions A-E) ---
+  edge_ss_a_decomp:
+    group: "proposed"
+    display_name: "SS-A: MobileNetV3-S + 14x14 Algebraic Density (no KD)"
+    backend: "edge_ss"
+    vision_backbone: "mobilenetv3_small_100"
+    pretrained: true
+    use_evidence: true
+    use_algebraic_density: true
+    use_hurdle_gate: false
+    use_dfl_head: false
+    use_cross_attn: false
+    use_kendall_loss: false
+    use_multi_q_batching: false
+    img_size: 224
+    hidden_dim: 256
+    fpn_dim: 160
+    embed_dim: 96
+    lstm_hidden: 128
+    lstm_layers: 1
+    dropout: 0.2
+    edge_friendly: true
+    reference: "Direction A: 14x14 non-negative flooded & non_flooded density maps with exact algebraic total = fld + nf"
+    recommended_recipe:
+      epochs: 40
+      batch_size: 32
+      eval_batch_size: 64
+      grad_accum_steps: 1
+      lr: 3.0e-4
+      source: "Single-stage Edge VQA matched budget (40 ep, eff_bs=32 QA, AdamW lr=3e-4)"
+
+  edge_ss_b_hurdle_dfl:
+    group: "proposed"
+    display_name: "SS-B: MobileNetV3-S + Hurdle Gate + DFL Count (no KD)"
+    backend: "edge_ss"
+    vision_backbone: "mobilenetv3_small_100"
+    pretrained: true
+    use_evidence: true
+    use_algebraic_density: false
+    use_hurdle_gate: true
+    use_dfl_head: true
+    use_cross_attn: false
+    use_kendall_loss: false
+    use_multi_q_batching: false
+    img_size: 224
+    hidden_dim: 256
+    fpn_dim: 160
+    embed_dim: 96
+    lstm_hidden: 128
+    lstm_layers: 1
+    dropout: 0.2
+    edge_friendly: true
+    reference: "Direction B: Zero-inflated hurdle presence gates + Distribution Focal Loss bin expectation"
+    recommended_recipe:
+      epochs: 40
+      batch_size: 32
+      eval_batch_size: 64
+      grad_accum_steps: 1
+      lr: 3.0e-4
+      source: "Single-stage Edge VQA matched budget (40 ep, eff_bs=32 QA, AdamW lr=3e-4)"
+
+  edge_ss_c_cross_attn:
+    group: "proposed"
+    display_name: "SS-C: MobileNetV3-S + 14x14 Cross-Attn (no KD)"
+    backend: "edge_ss"
+    vision_backbone: "mobilenetv3_small_100"
+    pretrained: true
+    use_evidence: true
+    use_algebraic_density: false
+    use_hurdle_gate: false
+    use_dfl_head: false
+    use_cross_attn: true
+    use_kendall_loss: false
+    use_multi_q_batching: false
+    img_size: 224
+    hidden_dim: 256
+    fpn_dim: 160
+    embed_dim: 96
+    lstm_hidden: 128
+    lstm_layers: 1
+    dropout: 0.2
+    num_heads: 4
+    edge_friendly: true
+    reference: "Direction C: Question-guided 1-layer multi-head cross-attention over 14x14 FPN patch tokens"
+    recommended_recipe:
+      epochs: 40
+      batch_size: 32
+      eval_batch_size: 64
+      grad_accum_steps: 1
+      lr: 3.0e-4
+      source: "Single-stage Edge VQA matched budget (40 ep, eff_bs=32 QA, AdamW lr=3e-4)"
+
+  edge_ss_d_mnv4_kendall:
+    group: "proposed"
+    display_name: "SS-D: MobileNetV4-S + BiLSTM + Kendall Auto-Loss (no KD)"
+    backend: "edge_ss"
+    vision_backbone: "mobilenetv4_conv_small.e2400_r224_in1k"
+    pretrained: true
+    use_evidence: true
+    use_algebraic_density: false
+    use_hurdle_gate: false
+    use_dfl_head: false
+    use_cross_attn: false
+    use_kendall_loss: true
+    use_multi_q_batching: false
+    img_size: 224
+    hidden_dim: 256
+    fpn_dim: 160
+    embed_dim: 96
+    lstm_hidden: 128
+    lstm_layers: 1
+    dropout: 0.2
+    edge_friendly: true
+    reference: "Direction D: Compact MobileNetV4-S visual backbone + Kendall homoscedastic uncertainty loss"
+    recommended_recipe:
+      epochs: 40
+      batch_size: 32
+      eval_batch_size: 64
+      grad_accum_steps: 1
+      lr: 3.0e-4
+      source: "Single-stage Edge VQA matched budget (40 ep, eff_bs=32 QA, AdamW lr=3e-4)"
+
+  edge_ss_e_multiq:
+    group: "proposed"
+    display_name: "SS-E: MobileNetV3-S + Multi-Q Image Batching (no KD)"
+    backend: "edge_ss"
+    vision_backbone: "mobilenetv3_small_100"
+    pretrained: true
+    use_evidence: true
+    use_algebraic_density: false
+    use_hurdle_gate: false
+    use_dfl_head: false
+    use_cross_attn: false
+    use_kendall_loss: false
+    use_multi_q_batching: true
+    img_size: 224
+    hidden_dim: 256
+    fpn_dim: 160
+    embed_dim: 96
+    lstm_hidden: 128
+    lstm_layers: 1
+    dropout: 0.2
+    edge_friendly: true
+    reference: "Direction E: 1-pass-per-image multi-question batching with same-image cross-task entailment"
+    recommended_recipe:
+      epochs: 40
+      batch_size: 32
+      eval_batch_size: 64
+      grad_accum_steps: 1
+      lr: 3.0e-4
+      source: "Single-stage Edge VQA matched budget (40 ep, eff_bs=32 QA, AdamW lr=3e-4)"
+
+  edge_ss_full_mv3:
+    group: "proposed"
+    display_name: "SS-Full (MV3-S): A+B+C+Kendall+E (~2.5M, no KD)"
+    backend: "edge_ss"
+    vision_backbone: "mobilenetv3_small_100"
+    pretrained: true
+    use_evidence: true
+    use_algebraic_density: true
+    use_hurdle_gate: true
+    use_dfl_head: true
+    use_cross_attn: true
+    use_kendall_loss: true
+    use_multi_q_batching: true
+    img_size: 224
+    hidden_dim: 256
+    fpn_dim: 160
+    embed_dim: 96
+    lstm_hidden: 128
+    lstm_layers: 1
+    dropout: 0.2
+    num_heads: 4
+    edge_friendly: true
+    reference: "Combined single-stage ultra-light (~2.5M): 14x14 Algebraic + Hurdle + DFL + Cross-Attn + Kendall + Multi-Q"
+    recommended_recipe:
+      epochs: 40
+      batch_size: 32
+      eval_batch_size: 64
+      grad_accum_steps: 1
+      lr: 3.0e-4
+      source: "Single-stage Edge VQA matched budget (40 ep, eff_bs=32 QA, AdamW lr=3e-4)"
+
+  edge_ss_full_mnv4:
+    group: "proposed"
+    display_name: "SS-Full (MNV4-S): A+B+C+Kendall+E (~2.9M, no KD)"
+    backend: "edge_ss"
+    vision_backbone: "mobilenetv4_conv_small.e2400_r224_in1k"
+    pretrained: true
+    use_evidence: true
+    use_algebraic_density: true
+    use_hurdle_gate: true
+    use_dfl_head: true
+    use_cross_attn: true
+    use_kendall_loss: true
+    use_multi_q_batching: true
+    img_size: 224
+    hidden_dim: 256
+    fpn_dim: 160
+    embed_dim: 96
+    lstm_hidden: 128
+    lstm_layers: 1
+    dropout: 0.2
+    num_heads: 4
+    edge_friendly: true
+    reference: "Combined single-stage MobileNetV4-S (~2.9M): 14x14 Algebraic + Hurdle + DFL + Cross-Attn + Kendall + Multi-Q"
+    recommended_recipe:
+      epochs: 40
+      batch_size: 32
+      eval_batch_size: 64
+      grad_accum_steps: 1
+      lr: 3.0e-4
+      source: "Single-stage Edge VQA matched budget (40 ep, eff_bs=32 QA, AdamW lr=3e-4)"
+
+  edge_ss_full_cnx_atto:
+    group: "proposed"
+    display_name: "SS-Full (ConvNeXt-Atto): A+B+C+Kendall+E (~4.8M, no KD)"
+    backend: "edge_ss"
+    vision_backbone: "convnext_atto.d2_in1k"
+    pretrained: true
+    use_evidence: true
+    use_algebraic_density: true
+    use_hurdle_gate: true
+    use_dfl_head: true
+    use_cross_attn: true
+    use_kendall_loss: true
+    use_multi_q_batching: true
+    img_size: 224
+    hidden_dim: 256
+    fpn_dim: 160
+    embed_dim: 96
+    lstm_hidden: 128
+    lstm_layers: 1
+    dropout: 0.2
+    num_heads: 4
+    edge_friendly: true
+    reference: "Combined single-stage ConvNeXt-Atto (~4.8M, ~20x smaller than ConvNeXt-T+DistilBERT!): A+B+C+Kendall+E"
+    recommended_recipe:
+      epochs: 40
+      batch_size: 32
+      eval_batch_size: 64
+      grad_accum_steps: 1
+      lr: 3.0e-4
+      source: "Single-stage Edge VQA matched budget (40 ep, eff_bs=32 QA, AdamW lr=3e-4)"
+
+  edge_ss_full_repvit:
+    group: "proposed"
+    display_name: "SS-Full (RepViT-M0.9): A+B+C+Kendall+E (~6.1M, no KD)"
+    backend: "edge_ss"
+    vision_backbone: "repvit_m0_9.dist_450e_in1k"
+    pretrained: true
+    use_evidence: true
+    use_algebraic_density: true
+    use_hurdle_gate: true
+    use_dfl_head: true
+    use_cross_attn: true
+    use_kendall_loss: true
+    use_multi_q_batching: true
+    img_size: 224
+    hidden_dim: 256
+    fpn_dim: 160
+    embed_dim: 96
+    lstm_hidden: 128
+    lstm_layers: 1
+    dropout: 0.2
+    num_heads: 4
+    edge_friendly: true
+    reference: "Combined single-stage RepViT-M0.9 (~6.1M, ~16x smaller than ConvNeXt-T+DistilBERT!): A+B+C+Kendall+E"
+    recommended_recipe:
+      epochs: 40
+      batch_size: 32
+      eval_batch_size: 64
+      grad_accum_steps: 1
+      lr: 3.0e-4
+      source: "Single-stage Edge VQA matched budget (40 ep, eff_bs=32 QA, AdamW lr=3e-4)"
+
   # --- Official Vendored Published Baselines (adapted verbatim from official repos!) ---
   # See src/floodvqa/third_party/THIRD_PARTY_NOTICES.md for pinned commits & licenses.
   kane2022_cnx_mul:
