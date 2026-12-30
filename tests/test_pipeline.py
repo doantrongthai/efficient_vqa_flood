@@ -1700,3 +1700,82 @@ def test_floodgraph_eq_and_floodproto_end_to_end(tmp_path: Path):
         )
         sr = run_experiment(cfg_r)
         assert sr["metrics"]["overall_accuracy"] == s["metrics"]["overall_accuracy"]
+
+
+def test_floodgraph_hr_end_to_end(tmp_path: Path):
+    """Verify FloodGraph-HR (stride-4 56x56/80x80 peak counter + tail Huber + soft-Gaussian count CE)."""
+    from floodvqa.models.floodgraph_hr import FloodGraphHRNet
+
+    ms = get_model_presets()
+    for k in ("floodgraph_hr_atto", "floodgraph_hr_femto", "floodgraph_hr_pico", "floodgraph_hr_atto_320"):
+        assert k in ms
+    assert "floodgraph_hr" in list_registered_backends()
+
+    net = FloodGraphHRNet(vocab_size=24, num_classes=6, vision_backbone="tiny_cnn", pretrained=False, img_size=224, ord_cols=(0, 1, 2), max_count_bin=40).eval()
+    with torch.no_grad():
+        pv = torch.randn(2, 3, 224, 224)
+        ids = torch.ones(4, 8, dtype=torch.long)
+        mask = torch.ones(4, 8, dtype=torch.long)
+        img_idx = torch.tensor([0, 0, 1, 1], dtype=torch.long)
+        out = net.predict_from_image_cache(net.encode_image_cache(pv), ids, mask, img_indices=img_idx)
+    assert torch.allclose(out["pred_total"], out["pred_flooded"] + out["pred_non_flooded"], atol=1e-5)
+    assert out["pred_total"].mean().item() < 15.0
+
+    aifs_dir = tmp_path / "aifs_hr"
+    rows = []
+    for i in range(12):
+        _make_dummy_image(aifs_dir / "images" / f"h_{i}.jpg", size=(224, 224), color=(i * 17 % 255, 130, 140))
+        flooded = "yes" if i % 2 == 0 else "no"
+        tot = 0 if i == 3 else (4 + i * 2)
+        fld = (tot // 2) if (flooded == "yes" and tot > 0) else 0
+        env = "low" if i % 3 == 0 else ("moderate" if i % 3 == 1 else "high")
+        rows.append({"image": f"h_{i}.jpg", "buildings": tot, "flooded_buildings": fld, "environment": env, "sky": "yes", "flooded": flooded, "split": "train" if i < 8 else "test"})
+    pd.DataFrame(rows).to_csv(aifs_dir / "meta.csv", index=False)
+
+    cfg = ExperimentConfig(
+        dataset_name="aifloodsense",
+        model_name="floodgraph_hr_atto",
+        run_mode="train_and_eval",
+        use_cv=False,
+        exp_name="fg_hr_smoke",
+        local_dataset_dir=str(aifs_dir),
+        output_root=str(tmp_path / "out_hr"),
+        data_root=str(tmp_path / "data_hr"),
+        epochs=2,
+        batch_size=8,
+        eval_batch_size=8,
+        bootstrap_iters=20,
+        profile_warmup=1,
+        profile_iters=1,
+        save_checkpoint=True,
+        save_plots=False,
+        save_env_freeze=False,
+        device="cpu",
+        model_overrides={"vision_backbone": "tiny_cnn", "pretrained": False},
+    )
+    s = run_experiment(cfg)
+    assert s["train_info"]["kd_mode"] == "off_single_stage"
+    assert s["metrics"]["consistency"]["rule_flooded_le_total_rate"] == 1.0
+    assert 1.0 <= s["train_info"]["temperature"] <= 4.0
+
+    cfg_r = ExperimentConfig(
+        dataset_name="aifloodsense",
+        model_name="floodgraph_hr_atto",
+        run_mode="eval_only",
+        use_cv=False,
+        exp_name="fg_hr_reload",
+        checkpoint_path=s["train_info"]["checkpoint_dir"],
+        local_dataset_dir=str(aifs_dir),
+        output_root=str(tmp_path / "out_hr"),
+        data_root=str(tmp_path / "data_hr"),
+        eval_batch_size=8,
+        bootstrap_iters=20,
+        profile_warmup=1,
+        profile_iters=1,
+        save_plots=False,
+        save_env_freeze=False,
+        device="cpu",
+        model_overrides={"vision_backbone": "tiny_cnn", "pretrained": False},
+    )
+    sr = run_experiment(cfg_r)
+    assert sr["metrics"]["overall_accuracy"] == s["metrics"]["overall_accuracy"]

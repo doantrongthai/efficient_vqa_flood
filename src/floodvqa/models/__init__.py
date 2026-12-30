@@ -12,6 +12,7 @@ from floodvqa.models.base import (
 from floodvqa.models import (  # noqa: F401
     edge_single_stage,
     floodgraph_eq,
+    floodgraph_hr,
     floodgraph_nano,
     floodproto_edge,
     fusion_baseline,
