@@ -1521,3 +1521,84 @@ def test_edge_ss_v3_fpn28_bayes_ordinal_cal(tmp_path: Path):
     )
     sr = run_experiment(cfg_r)
     assert sr["metrics"]["overall_accuracy"] == s["metrics"]["overall_accuracy"]
+
+
+def test_floodgraph_nano_end_to_end(tmp_path: Path):
+    """Verify FloodGraph-Nano (TS-LEP 28x28 + 6x6 EGR + DPC + UARC) shapes, interpretability, exact conservation & reload."""
+    from floodvqa.models.floodgraph_nano import FloodGraphNanoNet
+
+    ms = get_model_presets()
+    assert "floodgraph_nano" in ms and "floodgraph_mnv4" in ms
+    assert "floodgraph" in list_registered_backends()
+
+    net = FloodGraphNanoNet(vocab_size=24, num_classes=6, vision_backbone="tiny_cnn", pretrained=False, max_count_bin=40).eval()
+    with torch.no_grad():
+        pv = torch.randn(2, 3, 224, 224)
+        ids = torch.ones(5, 8, dtype=torch.long)
+        mask = torch.ones(5, 8, dtype=torch.long)
+        img_idx = torch.tensor([0, 0, 0, 1, 1], dtype=torch.long)
+        out = net.predict_from_image_cache(net.encode_image_cache(pv), ids, mask, img_indices=img_idx)
+    assert out["graph_attn"].shape == (5, 6, 6)
+    assert torch.allclose(out["graph_attn"].sum(dim=-1), torch.ones(5, 6), atol=1e-5)
+    assert torch.allclose(out["pred_total"], out["pred_flooded"] + out["pred_non_flooded"], atol=1e-5)
+    assert out["pred_total"].mean().item() < 10.0
+
+    aifs_dir = tmp_path / "aifs_fg"
+    rows = []
+    for i in range(12):
+        _make_dummy_image(aifs_dir / "images" / f"g_{i}.jpg", size=(224, 224), color=(i * 19 % 255, 100, 160))
+        flooded = "yes" if i % 2 == 0 else "no"
+        tot = 0 if i == 3 else (4 + i * 2)
+        fld = (tot // 2) if (flooded == "yes" and tot > 0) else 0
+        env = "low" if i % 3 == 0 else ("moderate" if i % 3 == 1 else "high")
+        rows.append({"image": f"g_{i}.jpg", "buildings": tot, "flooded_buildings": fld, "environment": env, "sky": "yes", "flooded": flooded, "split": "train" if i < 8 else "test"})
+    pd.DataFrame(rows).to_csv(aifs_dir / "meta.csv", index=False)
+
+    cfg = ExperimentConfig(
+        dataset_name="aifloodsense",
+        model_name="floodgraph_nano",
+        run_mode="train_and_eval",
+        use_cv=False,
+        exp_name="fg_nano_smoke",
+        local_dataset_dir=str(aifs_dir),
+        output_root=str(tmp_path / "out_fg"),
+        data_root=str(tmp_path / "data_fg"),
+        epochs=3,
+        batch_size=8,
+        eval_batch_size=8,
+        bootstrap_iters=20,
+        profile_warmup=1,
+        profile_iters=1,
+        save_checkpoint=True,
+        save_plots=False,
+        save_env_freeze=False,
+        device="cpu",
+        model_overrides={"vision_backbone": "tiny_cnn", "pretrained": False},
+    )
+    s = run_experiment(cfg)
+    assert s["efficiency"]["params_total_m"] < 2.0
+    assert s["train_info"]["kd_mode"] == "off_single_stage"
+    assert s["metrics"]["consistency"]["rule_flooded_le_total_rate"] == 1.0
+    assert 0.5 <= s["train_info"]["temperature"] <= 4.0
+
+    cfg_r = ExperimentConfig(
+        dataset_name="aifloodsense",
+        model_name="floodgraph_nano",
+        run_mode="eval_only",
+        use_cv=False,
+        exp_name="fg_nano_reload",
+        checkpoint_path=s["train_info"]["checkpoint_dir"],
+        local_dataset_dir=str(aifs_dir),
+        output_root=str(tmp_path / "out_fg"),
+        data_root=str(tmp_path / "data_fg"),
+        eval_batch_size=8,
+        bootstrap_iters=20,
+        profile_warmup=1,
+        profile_iters=1,
+        save_plots=False,
+        save_env_freeze=False,
+        device="cpu",
+        model_overrides={"vision_backbone": "tiny_cnn", "pretrained": False},
+    )
+    sr = run_experiment(cfg_r)
+    assert sr["metrics"]["overall_accuracy"] == s["metrics"]["overall_accuracy"]

@@ -11,6 +11,7 @@ from floodvqa.models.base import (
 # Register built-in backends via side-effect imports
 from floodvqa.models import (  # noqa: F401
     edge_single_stage,
+    floodgraph_nano,
     fusion_baseline,
     hf_vlm,
     official_baselines,
