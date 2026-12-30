@@ -685,6 +685,146 @@ models:
       lr: 4.0e-4
       source: "FloodGraph V2 recipe (50 ep, target_img_bs=16, AdamW lr=4e-4, wd=0.03, ls=0.02, D4 nadir aug)"
 
+  # --- Tier 2E: FloodGraph-EQ (CVEGC D4 Spatial Density Equivariance + 15d Physics + Monotonic Ordinal Bridge) ---
+  floodgraph_eq_nano:
+    group: "proposed"
+    display_name: "FloodGraph-EQ-Nano: MV3-S + CVEGC + 15d-Phys + OrdBridge (1.59M, no KD)"
+    backend: "floodgraph_eq"
+    vision_backbone: "mobilenetv3_small_100"
+    pretrained: true
+    fpn_dim: 96
+    fpn28_dim: 64
+    node_dim: 96
+    hidden_dim: 160
+    embed_dim: 64
+    lstm_hidden: 96
+    graph_layers: 2
+    dropout: 0.2
+    label_smoothing: 0.02
+    density_l1_reg: 0.01
+    equiv_weight: 0.30
+    weight_decay: 0.03
+    use_d4_nadir_aug: true
+    target_img_bs: 16
+    use_ema_eval: true
+    ema_decay: 0.992
+    use_temp_scaling: true
+    img_size: 224
+    edge_friendly: true
+    reference: "FloodGraph-EQ-Nano (no KD, zero-mask self-sup, Jetson-ready): CVEGC exact spatial density equivariance + 15d physics descriptor + learnable monotonic ordinal density bridge"
+    recommended_recipe:
+      epochs: 50
+      batch_size: 32
+      eval_batch_size: 64
+      grad_accum_steps: 1
+      lr: 4.0e-4
+      source: "FloodGraph-EQ recipe (50 ep, target_img_bs=16, AdamW lr=4e-4, wd=0.03, ls=0.02, CVEGC eq_w=0.30)"
+
+  floodgraph_eq_atto:
+    group: "proposed"
+    display_name: "FloodGraph-EQ-Atto: ConvNeXt-Atto + CVEGC + 15d-Phys + OrdBridge (4.29M, no KD)"
+    backend: "floodgraph_eq"
+    vision_backbone: "convnext_atto.d2_in1k"
+    pretrained: true
+    fpn_dim: 128
+    fpn28_dim: 80
+    node_dim: 128
+    hidden_dim: 192
+    embed_dim: 64
+    lstm_hidden: 96
+    graph_layers: 2
+    dropout: 0.2
+    label_smoothing: 0.02
+    density_l1_reg: 0.01
+    equiv_weight: 0.30
+    weight_decay: 0.03
+    use_d4_nadir_aug: true
+    target_img_bs: 16
+    use_ema_eval: true
+    ema_decay: 0.992
+    use_temp_scaling: true
+    img_size: 224
+    edge_friendly: true
+    reference: "FloodGraph-EQ-Atto (LayerNorm backbone, no KD, zero-mask self-sup, Jetson-ready): CVEGC exact spatial density equivariance + 15d physics descriptor + learnable monotonic ordinal density bridge"
+    recommended_recipe:
+      epochs: 50
+      batch_size: 32
+      eval_batch_size: 64
+      grad_accum_steps: 1
+      lr: 4.0e-4
+      source: "FloodGraph-EQ recipe (50 ep, target_img_bs=16, AdamW lr=4e-4, wd=0.03, ls=0.02, CVEGC eq_w=0.30)"
+
+  # --- Tier 2F: FloodProto-Edge (Orthogonal K=16 Prototypes + Axial-14x14 + E=4 Task-Routed Micro-MoE, NO KD) ---
+  floodproto_nano:
+    group: "proposed"
+    display_name: "FloodProto-Nano: MV3-S + K=16 Proto + Axial14 + E=4 MoE (1.63M, no KD)"
+    backend: "floodproto"
+    vision_backbone: "mobilenetv3_small_100"
+    pretrained: true
+    fpn_dim: 96
+    fpn28_dim: 64
+    num_concepts: 16
+    num_experts: 4
+    hidden_dim: 160
+    embed_dim: 64
+    lstm_hidden: 96
+    dropout: 0.2
+    label_smoothing: 0.02
+    density_l1_reg: 0.01
+    ortho_weight: 0.15
+    moe_bal_weight: 0.10
+    weight_decay: 0.03
+    use_d4_nadir_aug: true
+    target_img_bs: 16
+    use_ema_eval: true
+    ema_decay: 0.992
+    use_temp_scaling: true
+    img_size: 224
+    edge_friendly: true
+    reference: "FloodProto-Nano (no KD, Jetson-ready): orthogonal K=16 aerial concept prototypes + factorized Axial-14x14 attention + E=4 question-routed Micro-MoE + ordinal density bridge"
+    recommended_recipe:
+      epochs: 50
+      batch_size: 32
+      eval_batch_size: 64
+      grad_accum_steps: 1
+      lr: 4.0e-4
+      source: "FloodProto recipe (50 ep, target_img_bs=16, AdamW lr=4e-4, wd=0.03, ls=0.02, D4 nadir aug)"
+
+  floodproto_atto:
+    group: "proposed"
+    display_name: "FloodProto-Atto: ConvNeXt-Atto + K=16 Proto + Axial14 + E=4 MoE (4.29M, no KD)"
+    backend: "floodproto"
+    vision_backbone: "convnext_atto.d2_in1k"
+    pretrained: true
+    fpn_dim: 128
+    fpn28_dim: 80
+    num_concepts: 16
+    num_experts: 4
+    hidden_dim: 192
+    embed_dim: 64
+    lstm_hidden: 96
+    dropout: 0.2
+    label_smoothing: 0.02
+    density_l1_reg: 0.01
+    ortho_weight: 0.15
+    moe_bal_weight: 0.10
+    weight_decay: 0.03
+    use_d4_nadir_aug: true
+    target_img_bs: 16
+    use_ema_eval: true
+    ema_decay: 0.992
+    use_temp_scaling: true
+    img_size: 224
+    edge_friendly: true
+    reference: "FloodProto-Atto (LayerNorm backbone, no KD, Jetson-ready): orthogonal K=16 aerial concept prototypes + factorized Axial-14x14 attention + E=4 question-routed Micro-MoE + ordinal density bridge"
+    recommended_recipe:
+      epochs: 50
+      batch_size: 32
+      eval_batch_size: 64
+      grad_accum_steps: 1
+      lr: 4.0e-4
+      source: "FloodProto recipe (50 ep, target_img_bs=16, AdamW lr=4e-4, wd=0.03, ls=0.02, D4 nadir aug)"
+
   # --- Official Vendored Published Baselines (adapted verbatim from official repos!) ---
   # See src/floodvqa/third_party/THIRD_PARTY_NOTICES.md for pinned commits & licenses.
   kane2022_cnx_mul:
