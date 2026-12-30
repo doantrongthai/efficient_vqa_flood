@@ -422,6 +422,136 @@ models:
       lr: 3.0e-4
       source: "Single-stage Edge VQA matched budget (40 ep, eff_bs=32 QA, AdamW lr=3e-4)"
 
+  # --- Tier 2C: Single-Stage Edge VQA V3 (FPN 28x28 + Bayes Flood-Gate + Count->Cls + Ordinal + Cal, NO KD) ---
+  edge_ss_v3_mv3:
+    group: "proposed"
+    display_name: "SS-V3 (MV3-S): FPN28 + BayesGate + Count2Cls + Ord + Cal (~2.6M, no KD)"
+    backend: "edge_ss"
+    vision_backbone: "mobilenetv3_small_100"
+    pretrained: true
+    use_evidence: true
+    use_algebraic_density: true
+    use_fpn28: true
+    density_l1_reg: 0.01
+    use_hurdle_gate: true
+    use_bayes_flood_gate: true
+    use_dfl_head: true
+    use_cross_attn: true
+    use_count_to_cls: true
+    use_ordinal_density: true
+    use_kendall_loss: true
+    kendall_tight_clamp: true
+    use_multi_q_batching: true
+    label_smoothing: 0.05
+    weight_decay: 0.03
+    use_ema_eval: true
+    ema_decay: 0.992
+    use_temp_scaling: true
+    img_size: 224
+    hidden_dim: 256
+    fpn_dim: 160
+    fpn_28_dim: 96
+    embed_dim: 96
+    lstm_hidden: 128
+    lstm_layers: 1
+    dropout: 0.2
+    num_heads: 4
+    edge_friendly: true
+    reference: "Proposed V3 (MV3-S, no KD, Jetson/ONNX friendly): FPN 28x28 + Bayes Flood-Gate + Count->Scene + Ordinal Density + LS + EMA + Val Temp Scaling"
+    recommended_recipe:
+      epochs: 40
+      batch_size: 32
+      eval_batch_size: 64
+      grad_accum_steps: 1
+      lr: 3.0e-4
+      source: "Single-stage Edge VQA V3 matched budget (40 ep, eff_bs=32 QA, AdamW lr=3e-4, wd=0.03)"
+
+  edge_ss_v3_cnx_atto:
+    group: "proposed"
+    display_name: "SS-V3 (ConvNeXt-Atto): FPN28 + BayesGate + Count2Cls + Ord + Cal (~5.0M, no KD)"
+    backend: "edge_ss"
+    vision_backbone: "convnext_atto.d2_in1k"
+    pretrained: true
+    use_evidence: true
+    use_algebraic_density: true
+    use_fpn28: true
+    density_l1_reg: 0.01
+    use_hurdle_gate: true
+    use_bayes_flood_gate: true
+    use_dfl_head: true
+    use_cross_attn: true
+    use_count_to_cls: true
+    use_ordinal_density: true
+    use_kendall_loss: true
+    kendall_tight_clamp: true
+    use_multi_q_batching: true
+    label_smoothing: 0.05
+    weight_decay: 0.03
+    use_ema_eval: true
+    ema_decay: 0.992
+    use_temp_scaling: true
+    img_size: 224
+    hidden_dim: 256
+    fpn_dim: 160
+    fpn_28_dim: 96
+    embed_dim: 96
+    lstm_hidden: 128
+    lstm_layers: 1
+    dropout: 0.2
+    num_heads: 4
+    edge_friendly: true
+    reference: "Proposed V3 (ConvNeXt-Atto, no KD, Jetson/ONNX friendly): FPN 28x28 + Bayes Flood-Gate + Count->Scene + Ordinal Density + LS + EMA + Val Temp Scaling"
+    recommended_recipe:
+      epochs: 40
+      batch_size: 32
+      eval_batch_size: 64
+      grad_accum_steps: 1
+      lr: 3.0e-4
+      source: "Single-stage Edge VQA V3 matched budget (40 ep, eff_bs=32 QA, AdamW lr=3e-4, wd=0.03)"
+
+  edge_ss_v3_repvit:
+    group: "proposed"
+    display_name: "SS-V3 (RepViT-M0.9): FPN28 + BayesGate + Count2Cls + Ord + Cal (~6.4M, no KD)"
+    backend: "edge_ss"
+    vision_backbone: "repvit_m0_9.dist_450e_in1k"
+    pretrained: true
+    use_evidence: true
+    use_algebraic_density: true
+    use_fpn28: true
+    density_l1_reg: 0.01
+    use_hurdle_gate: true
+    use_bayes_flood_gate: true
+    use_dfl_head: true
+    use_cross_attn: true
+    use_count_to_cls: true
+    use_ordinal_density: true
+    use_kendall_loss: true
+    kendall_tight_clamp: true
+    use_multi_q_batching: true
+    label_smoothing: 0.05
+    weight_decay: 0.03
+    use_ema_eval: true
+    ema_decay: 0.992
+    use_temp_scaling: true
+    img_size: 224
+    hidden_dim: 256
+    fpn_dim: 160
+    fpn_28_dim: 96
+    embed_dim: 96
+    lstm_hidden: 128
+    lstm_layers: 1
+    dropout: 0.2
+    num_heads: 4
+    edge_friendly: true
+    reference: "Proposed V3 Flagship (RepViT-M0.9, no KD, Jetson TensorRT friendly): FPN 28x28 + Bayes Flood-Gate + Count->Scene + Ordinal Density + LS + EMA + Val Temp Scaling"
+    recommended_recipe:
+      epochs: 40
+      batch_size: 32
+      eval_batch_size: 64
+      grad_accum_steps: 1
+      lr: 3.0e-4
+      source: "Single-stage Edge VQA V3 matched budget (40 ep, eff_bs=32 QA, AdamW lr=3e-4, wd=0.03)"
+
   # --- Official Vendored Published Baselines (adapted verbatim from official repos!) ---
   # See src/floodvqa/third_party/THIRD_PARTY_NOTICES.md for pinned commits & licenses.
   kane2022_cnx_mul:

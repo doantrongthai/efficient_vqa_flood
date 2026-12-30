@@ -16,6 +16,7 @@ Implements 5 orthogonal, composable directions targeting real measured failures 
 
 from __future__ import annotations
 
+import copy
 import math
 import time
 from collections import defaultdict
@@ -51,72 +52,87 @@ from floodvqa.utils import atomic_torch_save, ensure_dir, get_amp_dtype, load_js
 
 
 class _TinyCNNMultiScale(nn.Module):
-    """Offline depthwise-separable backbone returning (14x14, 7x7) maps at 224x224."""
+    """Offline depthwise-separable backbone returning (14x14, 7x7) or (28x28, 14x14, 7x7) maps at 224x224."""
 
-    def __init__(self, c14: int = 128, c7: int = 256):
+    def __init__(self, c28: int = 80, c14: int = 128, c7: int = 256, use_fpn28: bool = False):
         super().__init__()
+        self.use_fpn28 = use_fpn28
         self.stem = nn.Sequential(
             nn.Conv2d(3, 32, 3, stride=2, padding=1, bias=False),  # 112x112
             nn.BatchNorm2d(32),
             nn.SiLU(inplace=True),
         )
-        self.stage_14 = nn.Sequential(
+        self.stage_28 = nn.Sequential(
             _DWSepBlock(32, 48, stride=2),   # 56x56
-            _DWSepBlock(48, 80, stride=2),   # 28x28
-            _DWSepBlock(80, c14, stride=2),  # 14x14
+            _DWSepBlock(48, c28, stride=2),  # 28x28
+        )
+        self.stage_14 = nn.Sequential(
+            _DWSepBlock(c28, c14, stride=2),  # 14x14
             _DWSepBlock(c14, c14, stride=1),
         )
         self.stage_7 = nn.Sequential(
             _DWSepBlock(c14, c7, stride=2),  # 7x7
             _DWSepBlock(c7, c7, stride=1),
         )
+        self.c28 = c28
         self.c14 = c14
         self.c7 = c7
 
-    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        f14 = self.stage_14(self.stem(x))
+    def forward(self, x: torch.Tensor):
+        f28 = self.stage_28(self.stem(x))
+        f14 = self.stage_14(f28)
         f7 = self.stage_7(f14)
-        return f14, f7
+        return (f28, f14, f7) if self.use_fpn28 else (f14, f7)
 
 
 class _TimmMultiScaleBackbone(nn.Module):
-    """Pretrained timm feature extractor returning `(14x14, 7x7)` spatial maps at 224x224."""
+    """Pretrained timm feature extractor returning (14x14, 7x7) or (28x28, 14x14, 7x7) maps at 224x224."""
 
-    def __init__(self, model_name: str, pretrained: bool = True):
+    def __init__(self, model_name: str, pretrained: bool = True, use_fpn28: bool = False):
         super().__init__()
         import timm
 
+        self.use_fpn28 = use_fpn28
+        indices = (-3, -2, -1) if use_fpn28 else (-2, -1)
         self.backbone = timm.create_model(
             model_name,
             pretrained=pretrained,
             features_only=True,
-            out_indices=(-2, -1),
+            out_indices=indices,
         )
         chs = list(self.backbone.feature_info.channels())
+        self.c28 = int(chs[-3]) if use_fpn28 else 0
         self.c14 = int(chs[-2])
         self.c7 = int(chs[-1])
 
-    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    def forward(self, x: torch.Tensor):
         feats = self.backbone(x)
-        return feats[-2], feats[-1]
+        return (feats[-3], feats[-2], feats[-1]) if self.use_fpn28 else (feats[-2], feats[-1])
 
 
 class KendallUncertaintyLoss(nn.Module):
     """Homoscedastic uncertainty weighting (Kendall et al., CVPR 2018) with clamped log-variances."""
 
-    def __init__(self, names: Tuple[str, ...] = ("cls", "cnt", "aux")):
+    def __init__(
+        self,
+        names: Tuple[str, ...] = ("cls", "cnt", "aux"),
+        min_log_var: float = -4.0,
+        max_log_var: float = 6.0,
+    ):
         super().__init__()
+        self.min_log_var = float(min_log_var)
+        self.max_log_var = float(max_log_var)
         self.log_vars = nn.ParameterDict({n: nn.Parameter(torch.zeros(())) for n in names})
 
     def combine(self, name: str, loss: torch.Tensor, is_regression: bool = False) -> torch.Tensor:
-        s = self.log_vars[name].clamp(-4.0, 6.0)
+        s = self.log_vars[name].clamp(self.min_log_var, self.max_log_var)
         factor = 0.5 if is_regression else 1.0
         return factor * torch.exp(-s) * loss + 0.5 * s
 
     def current_weights(self) -> Dict[str, float]:
         out: Dict[str, float] = {}
         for k, p in self.log_vars.items():
-            s = float(p.detach().clamp(-4.0, 6.0).item())
+            s = float(p.detach().clamp(self.min_log_var, self.max_log_var).item())
             fac = 0.5 if k != "cls" else 1.0
             out[k] = round(fac * math.exp(-s), 3)
         return out
@@ -133,6 +149,7 @@ class EdgeSingleStageNet(nn.Module):
         pretrained: bool = True,
         hidden_dim: int = 256,
         fpn_dim: int = 160,
+        fpn_28_dim: int = 96,
         embed_dim: int = 96,
         lstm_hidden: int = 128,
         lstm_layers: int = 1,
@@ -146,10 +163,15 @@ class EdgeSingleStageNet(nn.Module):
         use_dfl_head: bool = False,
         use_cross_attn: bool = False,
         use_kendall_loss: bool = False,
+        use_fpn28: bool = False,
+        use_bayes_flood_gate: bool = False,
+        use_count_to_cls: bool = False,
+        kendall_tight_clamp: bool = False,
     ):
         super().__init__()
         self.hidden_dim = hidden_dim
         self.fpn_dim = fpn_dim
+        self.fpn_28_dim = fpn_28_dim
         self.max_count_bin = int(max(8, max_count_bin))
         self.has_slot2_train = bool(has_slot2_train)
         self.use_evidence = bool(use_evidence)
@@ -158,11 +180,14 @@ class EdgeSingleStageNet(nn.Module):
         self.use_dfl_head = bool(use_dfl_head)
         self.use_cross_attn = bool(use_cross_attn)
         self.use_kendall_loss = bool(use_kendall_loss)
+        self.use_fpn28 = bool(use_fpn28)
+        self.use_bayes_flood_gate = bool(use_bayes_flood_gate)
+        self.use_count_to_cls = bool(use_count_to_cls)
 
         if vision_backbone == "tiny_cnn":
-            self.vision = _TinyCNNMultiScale(c14=128, c7=256)
+            self.vision = _TinyCNNMultiScale(c28=80, c14=128, c7=256, use_fpn28=self.use_fpn28)
         else:
-            self.vision = _TimmMultiScaleBackbone(model_name=vision_backbone, pretrained=pretrained)
+            self.vision = _TimmMultiScaleBackbone(model_name=vision_backbone, pretrained=pretrained, use_fpn28=self.use_fpn28)
 
         c14, c7 = self.vision.c14, self.vision.c7
         self.lat_7 = nn.Sequential(nn.Conv2d(c7, fpn_dim, 1, bias=False), nn.BatchNorm2d(fpn_dim), nn.SiLU(inplace=True))
@@ -175,6 +200,22 @@ class EdgeSingleStageNet(nn.Module):
             nn.BatchNorm2d(fpn_dim),
             nn.SiLU(inplace=True),
         )
+
+        # V3: 28x28 FPN stage (stride 8 -> 8x8 px/cell, 4x finer counting resolution!)
+        if self.use_fpn28:
+            c28 = self.vision.c28
+            self.lat_28 = nn.Sequential(nn.Conv2d(c28, fpn_28_dim, 1, bias=False), nn.BatchNorm2d(fpn_28_dim), nn.SiLU(inplace=True))
+            self.p14_to_28 = nn.Sequential(nn.Conv2d(fpn_dim, fpn_28_dim, 1, bias=False), nn.BatchNorm2d(fpn_28_dim), nn.SiLU(inplace=True))
+            self.fpn28_smooth = nn.Sequential(
+                nn.Conv2d(fpn_28_dim, fpn_28_dim, 3, padding=1, groups=fpn_28_dim, bias=False),
+                nn.BatchNorm2d(fpn_28_dim),
+                nn.SiLU(inplace=True),
+                nn.Conv2d(fpn_28_dim, fpn_28_dim, 1, bias=False),
+                nn.BatchNorm2d(fpn_28_dim),
+                nn.SiLU(inplace=True),
+            )
+        else:
+            self.lat_28 = None
 
         self.text = BiLSTMTextEncoder(
             vocab_size=vocab_size,
@@ -236,18 +277,37 @@ class EdgeSingleStageNet(nn.Module):
         self.flooded_count_head = nn.Sequential(nn.Linear(hidden_dim + ev_dim, 128), nn.GELU(), nn.Linear(128, 1))
         self.non_flooded_count_head = nn.Sequential(nn.Linear(hidden_dim + ev_dim, 128), nn.GELU(), nn.Linear(128, 1))
 
-        # Direction A: 14x14 Algebraic Decomposition Density Map [flooded, non_flooded] -> total = fld + nf
+        # Direction A (+ V3 28x28): Algebraic Decomposition Density Map [flooded, non_flooded] -> total = fld + nf
         if self.use_algebraic_density:
+            dens_in = fpn_28_dim if self.use_fpn28 else (fpn_dim + ev_ch)
             self.alg_density_head = nn.Sequential(
-                nn.Conv2d(fpn_dim + ev_ch, 64, 1, bias=False),
+                nn.Conv2d(dens_in, 64, 1, bias=False),
                 nn.BatchNorm2d(64),
                 nn.SiLU(inplace=True),
                 nn.Conv2d(64, 2, 1),  # [flooded_density, non_flooded_density]
             )
-            # softplus(-5.5) * 196 ≈ 0.8 buildings/channel initially (no 196x explosion!)
-            nn.init.constant_(self.alg_density_head[-1].bias, -5.5)
+            # Keep initial spatial sum ~0.8 buildings/channel (784 cells on 28x28, 196 cells on 14x14)
+            init_bias = -6.89 if self.use_fpn28 else -5.5
+            nn.init.constant_(self.alg_density_head[-1].bias, init_bias)
         else:
             self.alg_density_head = None
+
+        # V3 Factorized Bayes Flood-Gate: image-level P(is_flooded) multiplying flooded_buildings directly
+        if self.use_bayes_flood_gate:
+            self.img_flood_head = nn.Sequential(
+                nn.Linear(fpn_dim * 2 + ev_dim, 64),
+                nn.GELU(),
+                nn.Linear(64, 1),
+            )
+            nn.init.constant_(self.img_flood_head[-1].bias, 1.0)
+        else:
+            self.img_flood_head = None
+
+        # V3 Count->Scene Coupling: inject predicted count/flood-ratio summary into cls_head (great for density!)
+        if self.use_count_to_cls:
+            self.cnt_to_cls_proj = nn.Sequential(nn.Linear(4, hidden_dim), nn.LayerNorm(hidden_dim), nn.GELU())
+        else:
+            self.cnt_to_cls_proj = None
 
         # Direction B1: Zero-Inflated Hurdle Presence Gates [has_total, has_flooded, has_non_flooded]
         if self.use_hurdle_gate:
@@ -278,15 +338,29 @@ class EdgeSingleStageNet(nn.Module):
             self.dfl_total_head = None
             self.alg_dfl_gate = None
 
-        # Direction D: Kendall uncertainty weighting
-        self.kendall = KendallUncertaintyLoss(("cls", "cnt", "aux")) if self.use_kendall_loss else None
+        # Direction D: Kendall uncertainty weighting (tight clamp prevents runaway cls overconfidence in V3)
+        if self.use_kendall_loss:
+            lo_s, hi_s = (-0.7, 3.0) if kendall_tight_clamp else (-4.0, 6.0)
+            self.kendall = KendallUncertaintyLoss(("cls", "cnt", "aux"), min_log_var=lo_s, max_log_var=hi_s)
+        else:
+            self.kendall = None
 
     def encode_image_cache(self, pixel_values: torch.Tensor) -> Dict[str, Optional[torch.Tensor]]:
         """Run vision backbone + FPN + spatial heads ONCE per image."""
-        f14, f7 = self.vision(pixel_values)
+        if self.use_fpn28:
+            f28, f14, f7 = self.vision(pixel_values)
+        else:
+            f28 = None
+            f14, f7 = self.vision(pixel_values)
+
         p7 = self.lat_7(f7)
         p7_up = F.interpolate(p7, size=f14.shape[-2:], mode="nearest")
         p14 = self.fpn_smooth(self.lat_14(f14) + p7_up)  # (B, fpn_dim, 14, 14)
+
+        p28 = None
+        if self.use_fpn28 and f28 is not None and self.lat_28 is not None:
+            p14_up = F.interpolate(self.p14_to_28(p14), size=f28.shape[-2:], mode="nearest")
+            p28 = self.fpn28_smooth(self.lat_28(f28) + p14_up)  # (B, fpn_28_dim, 28, 28)
 
         ev_map = self.evidence(p14) if self.evidence is not None else None
         if ev_map is not None:
@@ -322,12 +396,11 @@ class EdgeSingleStageNet(nn.Module):
         else:
             toks = None
 
-        alg_counts = F.softplus(self.alg_density_head(p14_full)).sum(dim=(-2, -1)) if self.alg_density_head is not None else None
-        if self.hurdle_head is not None:
-            h_in = torch.cat([g_raw, ev_stats], dim=-1) if ev_stats is not None else g_raw
-            hurdle_logits = self.hurdle_head(h_in)  # (B, 3) [has_tot, has_fld, has_nf]
-        else:
-            hurdle_logits = None
+        dens_src = p28 if (self.use_fpn28 and p28 is not None) else p14_full
+        alg_counts = F.softplus(self.alg_density_head(dens_src)).sum(dim=(-2, -1)) if self.alg_density_head is not None else None
+        h_in = torch.cat([g_raw, ev_stats], dim=-1) if ev_stats is not None else g_raw
+        hurdle_logits = self.hurdle_head(h_in) if self.hurdle_head is not None else None
+        img_flood_logit = self.img_flood_head(h_in).squeeze(-1) if self.img_flood_head is not None else None
 
         return {
             "v_global": v_global,
@@ -335,6 +408,7 @@ class EdgeSingleStageNet(nn.Module):
             "patch_tokens": toks,
             "alg_counts": alg_counts,
             "hurdle_logits": hurdle_logits,
+            "img_flood_logit": img_flood_logit,
         }
 
     def predict_from_image_cache(
@@ -356,12 +430,14 @@ class EdgeSingleStageNet(nn.Module):
         toks_all = img_feat["patch_tokens"]
         alg_all = img_feat["alg_counts"]
         hurdle_all = img_feat["hurdle_logits"]
+        img_fld_all = img_feat.get("img_flood_logit")
 
         if img_indices is None:
             v_g = v_g_all
             ev_stats = ev_all
             alg_c = alg_all
             hurdle_l = hurdle_all
+            img_fld_l = img_fld_all
             if self.cross_attn is not None and toks_all is not None:
                 q_in = t.unsqueeze(1)
                 ao, _ = self.cross_attn(q_in, toks_all, toks_all, need_weights=False)
@@ -375,6 +451,7 @@ class EdgeSingleStageNet(nn.Module):
             ev_stats = ev_all[img_indices] if ev_all is not None else None
             alg_c = alg_all[img_indices] if alg_all is not None else None
             hurdle_l = hurdle_all[img_indices] if hurdle_all is not None else None
+            img_fld_l = img_fld_all[img_indices] if img_fld_all is not None else None
             if self.cross_attn is not None and toks_all is not None:
                 # Grouped per-image parallel cross-attention (1 KV pass per image!)
                 b_img = v_g_all.shape[0]
@@ -418,7 +495,8 @@ class EdgeSingleStageNet(nn.Module):
                 (F.softmax(ln.float(), dim=-1) * bv.float()).sum(dim=-1),
             )
 
-        # Compose final count predictions according to active directions (A / B)
+        # Compose final count predictions according to active directions (A / B / V3 Bayes gate)
+        p_img_fld = torch.sigmoid(img_fld_l.float()) if img_fld_l is not None else 1.0
         if alg_c is not None:
             alg_f = alg_c[:, 0].float()
             alg_n = alg_c[:, 1].float()
@@ -434,10 +512,11 @@ class EdgeSingleStageNet(nn.Module):
                 pt = torch.sigmoid(hurdle_l[:, 0].float())
                 pf = torch.sigmoid(hurdle_l[:, 1].float())
                 pn = torch.sigmoid(hurdle_l[:, 2].float())
-                pred_fld = pt * pf * raw_f
+                pred_fld = p_img_fld * pt * pf * raw_f
                 pred_nf = pt * pn * raw_n
             else:
-                pred_fld, pred_nf = raw_f, raw_n
+                pred_fld = p_img_fld * raw_f
+                pred_nf = raw_n
             # EXACT algebraic conservation: 0 <= fld <= tot, 0 <= nf <= tot, fld + nf == tot!
             pred_tot = pred_fld + pred_nf
         elif dfl_exp is not None:
@@ -447,10 +526,10 @@ class EdgeSingleStageNet(nn.Module):
                 pf = torch.sigmoid(hurdle_l[:, 1].float())
                 pn = torch.sigmoid(hurdle_l[:, 2].float())
                 pred_tot = pt * raw_t
-                pred_fld = pt * pf * raw_f
+                pred_fld = p_img_fld * pt * pf * raw_f
                 pred_nf = pt * pn * raw_n
             else:
-                pred_tot, pred_fld, pred_nf = raw_t, raw_f, raw_n
+                pred_tot, pred_fld, pred_nf = raw_t, p_img_fld * raw_f, raw_n
         else:
             raw_t, raw_f, raw_n = mlp_tot.float(), mlp_fld.float(), mlp_nf.float()
             if hurdle_l is not None:
@@ -458,18 +537,37 @@ class EdgeSingleStageNet(nn.Module):
                 pf = torch.sigmoid(hurdle_l[:, 1].float())
                 pn = torch.sigmoid(hurdle_l[:, 2].float())
                 pred_tot = pt * raw_t
-                pred_fld = pt * pf * raw_f
+                pred_fld = p_img_fld * pt * pf * raw_f
                 pred_nf = pt * pn * raw_n
             else:
-                pred_tot, pred_fld, pred_nf = raw_t, raw_f, raw_n
+                pred_tot, pred_fld, pred_nf = raw_t, p_img_fld * raw_f, raw_n
+
+        # V3 Count->Scene Coupling: let density/condition classification see detached count & flood ratio!
+        if self.cnt_to_cls_proj is not None:
+            tot_d = pred_tot.detach()
+            fld_d = pred_fld.detach()
+            nf_d = pred_nf.detach()
+            cnt_feats = torch.stack(
+                [
+                    torch.log1p(tot_d) / 4.0,
+                    torch.log1p(fld_d) / 4.0,
+                    torch.log1p(nf_d) / 4.0,
+                    fld_d / (tot_d + 1e-3),
+                ],
+                dim=-1,
+            ).to(dtype=h.dtype)
+            h_cls = h + 0.25 * self.cnt_to_cls_proj(cnt_feats)
+        else:
+            h_cls = h
 
         return {
-            "logits": self.cls_head(h),
+            "logits": self.cls_head(h_cls),
             "pred_total": pred_tot,
             "pred_flooded": pred_fld,
             "pred_non_flooded": pred_nf,
             "alg_counts": alg_c,
             "hurdle_logits": hurdle_l,
+            "img_flood_logit": img_fld_l,
             "dfl_logits": dfl_logits,
             "conf_logit": self.conf_head(h_cnt).squeeze(-1),
         }
@@ -687,8 +785,21 @@ class EdgeSingleStageModel(BaseVQAModel):
         self.use_dfl_head = bool(preset.get("use_dfl_head", False))
         self.use_cross_attn = bool(preset.get("use_cross_attn", False))
         self.use_kendall_loss = bool(preset.get("use_kendall_loss", False))
+        self.kendall_tight_clamp = bool(preset.get("kendall_tight_clamp", False))
         self.use_multi_q_batching = bool(preset.get("use_multi_q_batching", False))
         self.use_count_clamp = bool(preset.get("use_count_clamp", False))
+        # V3 upgrades (all default False -> 100% backward compatible with edge_ss_a..e / edge_ss_full_*)
+        self.use_fpn28 = bool(preset.get("use_fpn28", False))
+        self.use_bayes_flood_gate = bool(preset.get("use_bayes_flood_gate", False))
+        self.use_count_to_cls = bool(preset.get("use_count_to_cls", False))
+        self.use_ordinal_density = bool(preset.get("use_ordinal_density", False))
+        self.density_l1_reg = float(preset.get("density_l1_reg", 0.0))
+        self.label_smoothing = float(preset.get("label_smoothing", 0.0))
+        self.use_ema_eval = bool(preset.get("use_ema_eval", False))
+        self.ema_decay = float(preset.get("ema_decay", 0.992))
+        self.use_temp_scaling = bool(preset.get("use_temp_scaling", False))
+        self.weight_decay_override = float(preset.get("weight_decay", cfg.weight_decay))
+        self.temperature: float = 1.0
 
         self.tokenizer: Optional[SimpleWordTokenizer] = None
         self.net: Optional[EdgeSingleStageNet] = None
@@ -737,7 +848,58 @@ class EdgeSingleStageModel(BaseVQAModel):
                 use_dfl_head=self.use_dfl_head,
                 use_cross_attn=self.use_cross_attn,
                 use_kendall_loss=self.use_kendall_loss,
+                use_fpn28=self.use_fpn28,
+                use_bayes_flood_gate=self.use_bayes_flood_gate,
+                use_count_to_cls=self.use_count_to_cls,
+                kendall_tight_clamp=self.kendall_tight_clamp,
             ).to(self.device)
+
+    @torch.no_grad()
+    def _update_ema(self, ema_net: nn.Module) -> None:
+        assert self.net is not None
+        d = self.ema_decay
+        for ep, p in zip(ema_net.parameters(), self.net.parameters()):
+            ep.data.mul_(d).add_(p.data, alpha=1.0 - d)
+        for eb, b in zip(ema_net.buffers(), self.net.buffers()):
+            eb.data.copy_(b.data)
+
+    @torch.no_grad()
+    def _fit_temperature_on_val(self, val_samples: List[VQASample]) -> float:
+        """Guo et al. (ICML'17) single-scalar temperature scaling fitted STRICTLY on val split (zero test leak)."""
+        assert self.net is not None and self.tokenizer is not None
+        nc_val = [s for s in val_samples if not s.is_counting and s.answer in self.ans2idx]
+        if len(nc_val) < 10:
+            return 1.0
+        self.net.eval()
+        ev_unique = len({(s.image_path or s.image_id) for s in nc_val})
+        use_cache = self.cache_images_in_ram and ev_unique <= 4000
+        img_cache = build_image_tensor_cache(nc_val, img_size=self.img_size, cache=self._image_cache) if use_cache else None
+        ds = _SingleQADataset(nc_val, None if use_cache else self.eval_tf, self.tokenizer, self.ans2idx, {}, {}, image_cache=img_cache, img_size=self.img_size)
+        loader = DataLoader(ds, batch_size=self.cfg.eval_batch_size, shuffle=False, num_workers=0)
+        all_logits, all_targets = [], []
+        for batch in loader:
+            pv = batch["pixel_values"].to(self.device)
+            if pv.dtype == torch.uint8:
+                pv = gpu_batch_transform(pv, train=False)
+            ids = batch["input_ids"].to(self.device)
+            mask = batch["attention_mask"].to(self.device)
+            with self._amp_ctx():
+                out = self.net(pv, ids, mask)
+            all_logits.append(out["logits"].float().cpu())
+            all_targets.append(batch["cls_target"].cpu())
+        logits = torch.cat(all_logits, dim=0)
+        targets = torch.cat(all_targets, dim=0)
+        valid = targets != -100
+        logits, targets = logits[valid], targets[valid]
+        if len(targets) < 10:
+            return 1.0
+        best_t, best_nll = 1.0, float("inf")
+        for t in np.linspace(0.5, 4.0, 71):
+            nll = float(F.cross_entropy(logits / float(t), targets).item())
+            if nll < best_nll:
+                best_nll = nll
+                best_t = float(t)
+        return round(best_t, 3)
 
     def _amp_ctx(self):
         if self.device == "cuda" and self.amp_dtype_str in {"fp16", "bf16"}:
@@ -766,11 +928,23 @@ class EdgeSingleStageModel(BaseVQAModel):
             flush=True,
         )
         print(
-            f"[{self.model_name}] A_alg_dens={self.use_algebraic_density} | B_hurdle={self.use_hurdle_gate} "
-            f"| B_dfl={self.use_dfl_head} | C_cross_attn={self.use_cross_attn} "
-            f"| D_kendall={self.use_kendall_loss} | E_multi_q={self.use_multi_q_batching}",
+            f"[{self.model_name}] A_alg_dens={self.use_algebraic_density} | fpn28={self.use_fpn28} "
+            f"| B_hurdle={self.use_hurdle_gate} | B_dfl={self.use_dfl_head} | bayes_fld={self.use_bayes_flood_gate} "
+            f"| C_cross_attn={self.use_cross_attn} | cnt2cls={self.use_count_to_cls} | ord_dens={self.use_ordinal_density} "
+            f"| D_kendall={self.use_kendall_loss} | E_multi_q={self.use_multi_q_batching} "
+            f"| ls={self.label_smoothing} | ema={self.use_ema_eval} | temp_cal={self.use_temp_scaling}",
             flush=True,
         )
+
+        ord_cols: Optional[Tuple[int, int, int]] = None
+        if self.use_ordinal_density and all(k in self.ans2idx for k in ("low", "moderate", "high")):
+            ord_cols = (self.ans2idx["low"], self.ans2idx["moderate"], self.ans2idx["high"])
+
+        ema_net: Optional[nn.Module] = None
+        if self.use_ema_eval:
+            ema_net = copy.deepcopy(self.net).eval()
+            for p in ema_net.parameters():
+                p.requires_grad = False
 
         train_cnt_vals = [float(s.answer_num) for s in train_samples if s.is_counting and s.answer_num is not None]
         tail_ref_p75 = max(1.0, float(np.percentile(train_cnt_vals, 75))) if train_cnt_vals else 5.0
@@ -834,7 +1008,7 @@ class EdgeSingleStageModel(BaseVQAModel):
                 pin_memory=(self.device == "cuda"),
             )
 
-        optimizer = torch.optim.AdamW(self.net.parameters(), lr=self.cfg.lr, weight_decay=self.cfg.weight_decay)
+        optimizer = torch.optim.AdamW(self.net.parameters(), lr=self.cfg.lr, weight_decay=self.weight_decay_override)
         total_steps = max(1, len(tr_loader) * self.cfg.epochs)
         warmup_steps = int(total_steps * self.cfg.warmup_ratio)
 
@@ -855,6 +1029,8 @@ class EdgeSingleStageModel(BaseVQAModel):
 
         if resume_ckpt is not None:
             self.net.load_state_dict({k: v.to(self.device) for k, v in resume_ckpt["model_state"].items()})
+            if ema_net is not None and resume_ckpt.get("ema_state") is not None:
+                ema_net.load_state_dict({k: v.to(self.device) for k, v in resume_ckpt["ema_state"].items()})
             optimizer.load_state_dict(resume_ckpt["optimizer_state"])
             scheduler.load_state_dict(resume_ckpt["scheduler_state"])
             if scaler.is_enabled() and resume_ckpt.get("scaler_state"):
@@ -898,7 +1074,21 @@ class EdgeSingleStageModel(BaseVQAModel):
 
                     cls_valid = cls_t != -100
                     if cls_valid.any():
-                        ce_term = F.cross_entropy(out["logits"], cls_t, ignore_index=-100)
+                        ce_term = F.cross_entropy(
+                            out["logits"], cls_t, ignore_index=-100, label_smoothing=self.label_smoothing
+                        )
+                        # V3 Ordinal EMD/CDF loss for density_estimation (low < moderate < high)
+                        if ord_cols is not None:
+                            lo_i, md_i, hi_i = ord_cols
+                            is_ord = (cls_t == lo_i) | (cls_t == md_i) | (cls_t == hi_i)
+                            if is_ord.any():
+                                sub_lg = out["logits"][is_ord][:, [lo_i, md_i, hi_i]].float()
+                                p_ord = F.softmax(sub_lg, dim=-1)
+                                cdf_p = torch.cumsum(p_ord, dim=-1)
+                                y_sub = cls_t[is_ord]
+                                y_ord = torch.where(y_sub == lo_i, 0, torch.where(y_sub == md_i, 1, 2)).long()
+                                cdf_y = torch.cumsum(F.one_hot(y_ord, num_classes=3).float(), dim=-1)
+                                aux_term = aux_term + 0.5 * ((cdf_p - cdf_y) ** 2).mean()
 
                     # Sample-averaged counting loss across active slots (normalized by train p75 scale)
                     cnt_valid = (is_cnt == 1) & (num_t >= 0)
@@ -957,6 +1147,19 @@ class EdgeSingleStageModel(BaseVQAModel):
                                 torch.zeros_like(out["hurdle_logits"][no_fld, 1].float()),
                             )
 
+                    # V3 Factorized Bayes Flood-Gate supervision (0=not flooded, 1=flooded)
+                    if out.get("img_flood_logit") is not None:
+                        fld_known = img_is_fld >= 0
+                        if fld_known.any():
+                            aux_term = aux_term + 0.4 * F.binary_cross_entropy_with_logits(
+                                out["img_flood_logit"][fld_known].float(),
+                                img_is_fld[fld_known].float(),
+                            )
+
+                    # Mild spatial density L1 regularization prevents dense-scene overshoot
+                    if self.density_l1_reg > 0.0 and out.get("alg_counts") is not None:
+                        aux_term = aux_term + (self.density_l1_reg / cnt_scale) * out["alg_counts"].float().mean()
+
                     no_fb = img_has_fb == 0
                     yes_fb = img_has_fb == 1
                     if self.use_multi_q_batching and no_fb.any():
@@ -997,6 +1200,8 @@ class EdgeSingleStageModel(BaseVQAModel):
                     scaler.update()
                     if (not scaler.is_enabled()) or (scaler.get_scale() >= prev_scale):
                         scheduler.step()
+                if ema_net is not None:
+                    self._update_ema(ema_net)
 
                 r_loss += float(loss.detach().cpu())
                 r_ce += float(ce_term.detach().cpu())
@@ -1016,18 +1221,25 @@ class EdgeSingleStageModel(BaseVQAModel):
             if self.net.kendall is not None:
                 ep_info["kw"] = self.net.kendall.current_weights()
             if val_samples:
+                eval_model_ref = self.net
+                if ema_net is not None and ep >= 3:
+                    # Evaluate EMA shadow weights (smoother generalization on small/noisy aerial splits!)
+                    self.net = ema_net
                 vp = self.predict(val_samples)
+                self.net = eval_model_ref
                 vacc = sum(1 for p in vp if p.correct) / max(1, len(vp))
                 ep_info["val_acc"] = round(vacc, 5)
                 if vacc >= best_score:
                     best_score = vacc
-                    best_state = {k: v.detach().cpu().clone() for k, v in self.net.state_dict().items()}
+                    src_net = ema_net if (ema_net is not None and ep >= 3) else self.net
+                    best_state = {k: v.detach().cpu().clone() for k, v in src_net.state_dict().items()}
             history.append(ep_info)
             if self.cfg.resume_training and self.cfg.resume_dir:
                 atomic_torch_save(
                     {
                         "epoch": ep,
                         "model_state": {k: v.detach().cpu() for k, v in self.net.state_dict().items()},
+                        "ema_state": {k: v.detach().cpu() for k, v in ema_net.state_dict().items()} if ema_net is not None else None,
                         "optimizer_state": optimizer.state_dict(),
                         "scheduler_state": scheduler.state_dict(),
                         "scaler_state": scaler.state_dict() if scaler.is_enabled() else None,
@@ -1048,6 +1260,11 @@ class EdgeSingleStageModel(BaseVQAModel):
 
         if best_state is not None:
             self.net.load_state_dict({k: v.to(self.device) for k, v in best_state.items()})
+        elif ema_net is not None:
+            self.net.load_state_dict({k: v.to(self.device) for k, v in ema_net.state_dict().items()})
+        if self.use_temp_scaling and val_samples:
+            self.temperature = self._fit_temperature_on_val(val_samples)
+            print(f"[{self.model_name}] [Cal] Fitted val temperature T={self.temperature:.3f} (zero test leak)", flush=True)
         self.train_history = history
         return {
             "trained": True,
@@ -1056,10 +1273,16 @@ class EdgeSingleStageModel(BaseVQAModel):
             "best_val_acc": best_score,
             "kd_mode": "off_single_stage",
             "use_algebraic_density": self.use_algebraic_density,
+            "use_fpn28": self.use_fpn28,
+            "use_bayes_flood_gate": self.use_bayes_flood_gate,
+            "use_count_to_cls": self.use_count_to_cls,
+            "use_ordinal_density": self.use_ordinal_density,
             "use_hurdle_gate": self.use_hurdle_gate,
             "use_dfl_head": self.use_dfl_head,
             "use_cross_attn": self.use_cross_attn,
             "use_kendall_loss": self.use_kendall_loss,
+            "use_ema_eval": self.use_ema_eval,
+            "temperature": self.temperature,
             "use_multi_q_batching": self.use_multi_q_batching,
             "count_scale": round(cnt_scale, 3),
             "tail_ref_p75": round(tail_ref_p75, 3),
@@ -1116,7 +1339,7 @@ class EdgeSingleStageModel(BaseVQAModel):
                 with self._amp_ctx():
                     img_feat = self.net.encode_image_cache(pv)
                     out = self.net.predict_from_image_cache(img_feat, ids, mask, img_indices=img_idx)
-                    probs = F.softmax(out["logits"].float(), dim=-1)
+                    probs = F.softmax(out["logits"].float() / max(0.05, self.temperature), dim=-1)
                     conf_cls, idx_cls = probs.max(dim=-1)
                     conf_learned = torch.sigmoid(out["conf_logit"].float())
                     pred_tot = out["pred_total"].float()
@@ -1156,7 +1379,7 @@ class EdgeSingleStageModel(BaseVQAModel):
             mask = batch["attention_mask"].to(self.device)
             with self._amp_ctx():
                 out = self.net(pv, ids, mask)
-                probs = F.softmax(out["logits"].float(), dim=-1)
+                probs = F.softmax(out["logits"].float() / max(0.05, self.temperature), dim=-1)
                 conf_cls, idx_cls = probs.max(dim=-1)
                 conf_learned = torch.sigmoid(out["conf_logit"].float())
                 pred_tot = out["pred_total"].float()
@@ -1195,7 +1418,7 @@ class EdgeSingleStageModel(BaseVQAModel):
             conf = float(0.5 * conf_learned[i].item() + 0.5 * frac_conf)
             return make_prediction(s, raw, confidence=conf, pred_num_override=num, latency_ms=latency_ms)
         ans = self.idx2ans.get(int(idx_cls[i].item()), "")
-        conf = float(0.5 * conf_cls[i].item() + 0.5 * conf_learned[i].item())
+        conf = float(conf_cls[i].item()) if self.use_temp_scaling else float(0.5 * conf_cls[i].item() + 0.5 * conf_learned[i].item())
         return make_prediction(s, ans, confidence=conf, latency_ms=latency_ms)
 
     @torch.no_grad()
@@ -1256,6 +1479,7 @@ class EdgeSingleStageModel(BaseVQAModel):
                 "max_len": self.tokenizer.max_len,
                 "max_count_bin": self.max_count_bin,
                 "has_slot2_train": self.has_slot2_train,
+                "temperature": self.temperature,
                 "preset": self.preset,
             },
             out / "meta.json",
@@ -1269,6 +1493,7 @@ class EdgeSingleStageModel(BaseVQAModel):
         self.tokenizer = SimpleWordTokenizer(vocab=meta["vocab"], max_len=int(meta.get("max_len", 20)))
         self.max_count_bin = int(meta.get("max_count_bin", self.max_count_bin))
         self.has_slot2_train = bool(meta.get("has_slot2_train", True))
+        self.temperature = float(meta.get("temperature", 1.0))
         self._init_net()
         assert self.net is not None
         state = torch.load(p / "model.pt", map_location=self.device, weights_only=True)

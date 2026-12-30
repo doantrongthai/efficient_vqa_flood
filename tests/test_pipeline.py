@@ -1421,3 +1421,103 @@ def test_edge_single_stage_directions_a_to_e(tmp_path: Path):
     )
     sr = run_experiment(cfg_reload)
     assert sr["metrics"]["overall_accuracy"] == last_acc
+
+
+def test_edge_ss_v3_fpn28_bayes_ordinal_cal(tmp_path: Path):
+    """Verify V3 (FPN 28x28, Bayes flood-gate, count->cls, ordinal density, EMA, val temp scaling, checkpoint reload)."""
+    from floodvqa.models.edge_single_stage import EdgeSingleStageNet
+
+    ms = get_model_presets()
+    for name in ("edge_ss_v3_mv3", "edge_ss_v3_cnx_atto", "edge_ss_v3_repvit"):
+        assert name in ms and ms[name]["use_fpn28"] is True and ms[name]["use_bayes_flood_gate"] is True
+
+    # 1. Check 28x28 init avoids 784x softplus explosion & exact algebraic conservation holds
+    net = EdgeSingleStageNet(
+        vocab_size=24, num_classes=6, vision_backbone="tiny_cnn", pretrained=False,
+        max_count_bin=40, has_slot2_train=True,
+        use_evidence=True, use_algebraic_density=True, use_fpn28=True,
+        use_hurdle_gate=True, use_bayes_flood_gate=True, use_dfl_head=True,
+        use_cross_attn=True, use_count_to_cls=True, use_kendall_loss=True,
+        kendall_tight_clamp=True,
+    ).eval()
+    with torch.no_grad():
+        out = net(torch.randn(2, 3, 224, 224), torch.ones(2, 8, dtype=torch.long), torch.ones(2, 8, dtype=torch.long))
+    assert out["img_flood_logit"].shape == (2,)
+    assert torch.allclose(out["pred_total"], out["pred_flooded"] + out["pred_non_flooded"], atol=1e-5)
+    assert out["pred_total"].mean().item() < 10.0
+
+    # 2. End-to-end training on synthetic dataset with density_estimation (low/moderate/high) + dry/flooded images
+    aifs_dir = tmp_path / "aifs_v3"
+    rows = []
+    for i in range(14):
+        _make_dummy_image(aifs_dir / "images" / f"v3_{i}.jpg", size=(224, 224), color=(i * 17 % 255, 110, 150))
+        flooded = "yes" if i % 2 == 0 else "no"
+        tot = 0 if i == 3 else (4 + i * 2)
+        fld = (tot // 2) if (flooded == "yes" and tot > 0) else 0
+        env = "low" if i % 3 == 0 else ("moderate" if i % 3 == 1 else "high")
+        rows.append(
+            {
+                "image": f"v3_{i}.jpg",
+                "buildings": tot,
+                "flooded_buildings": fld,
+                "environment": env,
+                "sky": "yes" if i % 2 == 0 else "no",
+                "flooded": flooded,
+                "split": "train" if i < 10 else "test",
+            }
+        )
+    pd.DataFrame(rows).to_csv(aifs_dir / "meta.csv", index=False)
+
+    cfg = ExperimentConfig(
+        dataset_name="aifloodsense",
+        model_name="edge_ss_v3_repvit",
+        run_mode="train_and_eval",
+        use_cv=False,
+        exp_name="ss_v3_smoke",
+        local_dataset_dir=str(aifs_dir),
+        output_root=str(tmp_path / "out_v3"),
+        data_root=str(tmp_path / "data_v3"),
+        epochs=4,
+        batch_size=8,
+        eval_batch_size=8,
+        bootstrap_iters=20,
+        profile_warmup=1,
+        profile_iters=1,
+        save_checkpoint=True,
+        save_plots=False,
+        save_env_freeze=False,
+        device="cpu",
+        model_overrides={"vision_backbone": "tiny_cnn", "pretrained": False},
+    )
+    s = run_experiment(cfg)
+    assert s["train_info"]["use_fpn28"] is True
+    assert s["train_info"]["use_bayes_flood_gate"] is True
+    assert s["train_info"]["use_count_to_cls"] is True
+    assert s["train_info"]["use_ordinal_density"] is True
+    assert s["train_info"]["use_ema_eval"] is True
+    assert 0.5 <= s["train_info"]["temperature"] <= 4.0
+    assert s["train_info"]["history"][-1]["kw"]["cls"] <= 2.05
+    assert s["metrics"]["consistency"]["rule_flooded_le_total_rate"] == 1.0
+
+    # 3. Verify temperature-scaled checkpoint reload reproduces exact predictions/accuracy
+    cfg_r = ExperimentConfig(
+        dataset_name="aifloodsense",
+        model_name="edge_ss_v3_repvit",
+        run_mode="eval_only",
+        use_cv=False,
+        exp_name="ss_v3_reload",
+        checkpoint_path=s["train_info"]["checkpoint_dir"],
+        local_dataset_dir=str(aifs_dir),
+        output_root=str(tmp_path / "out_v3"),
+        data_root=str(tmp_path / "data_v3"),
+        eval_batch_size=8,
+        bootstrap_iters=20,
+        profile_warmup=1,
+        profile_iters=1,
+        save_plots=False,
+        save_env_freeze=False,
+        device="cpu",
+        model_overrides={"vision_backbone": "tiny_cnn", "pretrained": False},
+    )
+    sr = run_experiment(cfg_r)
+    assert sr["metrics"]["overall_accuracy"] == s["metrics"]["overall_accuracy"]
