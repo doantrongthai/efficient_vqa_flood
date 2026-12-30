@@ -377,12 +377,15 @@ class FloodGraphNanoModel(BaseVQAModel):
         self.img_size = int(preset.get("img_size", 224))
         self.cache_images_in_ram = bool(preset.get("cache_images_in_ram", True))
         self._image_cache: Optional[Dict[str, Any]] = {} if self.cache_images_in_ram else None
-        self.label_smoothing = float(preset.get("label_smoothing", 0.05))
+        self.label_smoothing = float(preset.get("label_smoothing", 0.02))
         self.density_l1_reg = float(preset.get("density_l1_reg", 0.01))
         self.ema_decay = float(preset.get("ema_decay", 0.992))
         self.use_ema_eval = bool(preset.get("use_ema_eval", True))
         self.use_temp_scaling = bool(preset.get("use_temp_scaling", True))
         self.weight_decay_override = float(preset.get("weight_decay", 0.03))
+        self.use_d4_nadir_aug = bool(preset.get("use_d4_nadir_aug", True)) and (getattr(cfg, "dataset_name", "") == "floodnet")
+        self.aug_noise_std = float(preset.get("aug_noise_std", 0.01 if self.use_d4_nadir_aug else 0.0))
+        self.target_img_bs = int(preset.get("target_img_bs", 16))
         self.temperature: float = 1.0
 
         self.tokenizer: Optional[SimpleWordTokenizer] = None
@@ -469,7 +472,8 @@ class FloodGraphNanoModel(BaseVQAModel):
         if len(targets) < 10:
             return 1.0
         best_t, best_nll = 1.0, float("inf")
-        for t in np.linspace(0.5, 4.0, 71):
+        # Constrain T >= 1.0 so label smoothing cannot induce over-sharpening (T < 1) on test shift
+        for t in np.linspace(1.0, 4.0, 61):
             nll = float(F.cross_entropy(logits / float(t), targets).item())
             if nll < best_nll:
                 best_nll = nll
@@ -534,8 +538,18 @@ class FloodGraphNanoModel(BaseVQAModel):
             img_size=self.img_size,
         )
         avg_q = len(train_samples) / max(1, len(tr_ds))
-        eff_img_bs = max(1, int(round(self.cfg.batch_size / max(1.0, avg_q))))
-        print(f"[{self.model_name}] [Multi-Q] {len(tr_ds)} unique imgs, avg {avg_q:.2f} QA/img -> img_bs={eff_img_bs}", flush=True)
+        base_img_bs = max(1, int(round(self.cfg.batch_size / max(1.0, avg_q))))
+        if self.target_img_bs > 0:
+            # Ensure >= 16 steps/epoch on small datasets (e.g. AIFloodSense 176 imgs -> img_bs=11; FloodNet 1364 -> 16)
+            cap_bs = max(base_img_bs, len(tr_ds) // 16)
+            eff_img_bs = min(cap_bs, max(base_img_bs, self.target_img_bs))
+        else:
+            eff_img_bs = base_img_bs
+        print(
+            f"[{self.model_name}] [Multi-Q] {len(tr_ds)} unique imgs, avg {avg_q:.2f} QA/img -> img_bs={eff_img_bs} "
+            f"| d4_nadir_aug={self.use_d4_nadir_aug} | ls={self.label_smoothing}",
+            flush=True,
+        )
         tr_loader = DataLoader(
             tr_ds,
             batch_size=eff_img_bs,
@@ -587,7 +601,16 @@ class FloodGraphNanoModel(BaseVQAModel):
             for batch in pbar:
                 pv = batch["pixel_values"].to(self.device, non_blocking=True)
                 if pv.dtype == torch.uint8:
-                    pv = gpu_batch_transform(pv, train=True)
+                    pv = gpu_batch_transform(
+                        pv,
+                        train=True,
+                        vflip_p=0.5 if self.use_d4_nadir_aug else 0.0,
+                        rot90=self.use_d4_nadir_aug,
+                        brightness=0.20 if self.use_d4_nadir_aug else 0.15,
+                        contrast=0.20 if self.use_d4_nadir_aug else 0.15,
+                        saturation=0.15 if self.use_d4_nadir_aug else 0.10,
+                        noise_std=self.aug_noise_std,
+                    )
                 ids = batch["input_ids"].to(self.device, non_blocking=True)
                 mask = batch["attention_mask"].to(self.device, non_blocking=True)
                 cls_t = batch["cls_target"].to(self.device, non_blocking=True)
@@ -670,7 +693,13 @@ class FloodGraphNanoModel(BaseVQAModel):
 
                     if cls_valid.any():
                         is_corr = (out["logits"].detach().argmax(dim=-1)[cls_valid] == cls_t[cls_valid]).float()
-                        aux_term = aux_term + 0.15 * F.binary_cross_entropy_with_logits(out["conf_logit"][cls_valid], is_corr)
+                        aux_term = aux_term + 0.2 * F.binary_cross_entropy_with_logits(out["conf_logit"][cls_valid], is_corr)
+                    if cnt_valid.any():
+                        for slot_id, head_key in ((0, "pred_total"), (1, "pred_flooded"), (2, "pred_non_flooded")):
+                            sm = cnt_valid & (c_slot == slot_id)
+                            if sm.any():
+                                is_corr_c = (out[head_key][sm].detach().round() == num_t[sm].round()).float()
+                                aux_term = aux_term + 0.1 * F.binary_cross_entropy_with_logits(out["conf_logit"][sm], is_corr_c)
 
                     loss = (
                         self.net.kendall.combine("cls", ce_term, is_regression=False)

@@ -894,7 +894,8 @@ class EdgeSingleStageModel(BaseVQAModel):
         if len(targets) < 10:
             return 1.0
         best_t, best_nll = 1.0, float("inf")
-        for t in np.linspace(0.5, 4.0, 71):
+        # Constrain T >= 1.0 so label smoothing cannot induce over-sharpening (T < 1) on test shift
+        for t in np.linspace(1.0, 4.0, 61):
             nll = float(F.cross_entropy(logits / float(t), targets).item())
             if nll < best_nll:
                 best_nll = nll

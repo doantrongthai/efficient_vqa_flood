@@ -552,10 +552,10 @@ models:
       lr: 3.0e-4
       source: "Single-stage Edge VQA V3 matched budget (40 ep, eff_bs=32 QA, AdamW lr=3e-4, wd=0.03)"
 
-  # --- Tier 2D: FloodGraph-Nano (< 2M params, Relational Evidence-Graph, NO KD, Jetson/TensorRT friendly!) ---
+  # --- Tier 2D: FloodGraph Family (Relational Evidence-Graph, NO KD, Jetson/TensorRT friendly!) ---
   floodgraph_nano:
     group: "proposed"
-    display_name: "FloodGraph-Nano: TS-LEP + 6x6 EGR + DPC + UARC (~1.5M, no KD)"
+    display_name: "FloodGraph-Nano: MV3-S + TS-LEP + 6x6 EGR + DPC + UARC (~1.57M, no KD)"
     backend: "floodgraph"
     vision_backbone: "mobilenetv3_small_100"
     pretrained: true
@@ -567,26 +567,28 @@ models:
     lstm_hidden: 96
     graph_layers: 2
     dropout: 0.2
-    label_smoothing: 0.05
+    label_smoothing: 0.02
     density_l1_reg: 0.01
     weight_decay: 0.03
+    use_d4_nadir_aug: true
+    target_img_bs: 16
     use_ema_eval: true
     ema_decay: 0.992
     use_temp_scaling: true
     img_size: 224
     edge_friendly: true
-    reference: "FloodGraph-Nano (~1.5M, no KD, Jetson-ready): Tri-Scale Laplacian-Evidence Pyramid (28x28) + 6x6 Question-Conditioned Typed Evidence Graph + Dual-Path Count-Aware Scene Coupling + UARC"
+    reference: "FloodGraph-Nano V2 (1.57M, no KD, Jetson-ready): TS-LEP 28x28 + 6x6 EGR + DPC + UARC (fixed cnt conf_head + T>=1 + D4 nadir aug + img_bs=16)"
     recommended_recipe:
-      epochs: 40
+      epochs: 50
       batch_size: 32
       eval_batch_size: 64
       grad_accum_steps: 1
-      lr: 3.0e-4
-      source: "FloodGraph-Nano matched budget (40 ep, eff_bs=32 QA, AdamW lr=3e-4, wd=0.03)"
+      lr: 4.0e-4
+      source: "FloodGraph V2 recipe (50 ep, target_img_bs=16, AdamW lr=4e-4, wd=0.03, ls=0.02, D4 nadir aug)"
 
   floodgraph_mnv4:
     group: "proposed"
-    display_name: "FloodGraph-MNV4: TS-LEP + 6x6 EGR + DPC + UARC (~1.9M, no KD)"
+    display_name: "FloodGraph-MNV4: MNV4-S + TS-LEP + 6x6 EGR + DPC + UARC (~1.95M, no KD)"
     backend: "floodgraph"
     vision_backbone: "mobilenetv4_conv_small.e2400_r224_in1k"
     pretrained: true
@@ -598,22 +600,90 @@ models:
     lstm_hidden: 96
     graph_layers: 2
     dropout: 0.2
-    label_smoothing: 0.05
+    label_smoothing: 0.02
     density_l1_reg: 0.01
     weight_decay: 0.03
+    use_d4_nadir_aug: true
+    target_img_bs: 16
     use_ema_eval: true
     ema_decay: 0.992
     use_temp_scaling: true
     img_size: 224
     edge_friendly: true
-    reference: "FloodGraph-MNV4 (~1.9M, no KD, Jetson-ready): MobileNetV4-S + TS-LEP + 6x6 EGR + DPC + UARC"
+    reference: "FloodGraph-MNV4 V2 (1.95M, no KD, Jetson-ready): MobileNetV4-S + TS-LEP + 6x6 EGR + DPC + UARC (fixed cnt conf_head + T>=1 + D4 nadir aug + img_bs=16)"
     recommended_recipe:
-      epochs: 40
+      epochs: 50
       batch_size: 32
       eval_batch_size: 64
       grad_accum_steps: 1
-      lr: 3.0e-4
-      source: "FloodGraph-MNV4 matched budget (40 ep, eff_bs=32 QA, AdamW lr=3e-4, wd=0.03)"
+      lr: 4.0e-4
+      source: "FloodGraph V2 recipe (50 ep, target_img_bs=16, AdamW lr=4e-4, wd=0.03, ls=0.02, D4 nadir aug)"
+
+  floodgraph_atto:
+    group: "proposed"
+    display_name: "FloodGraph-Atto: ConvNeXt-Atto + TS-LEP + 6x6 EGR + DPC + UARC (~4.3M, no KD)"
+    backend: "floodgraph"
+    vision_backbone: "convnext_atto.d2_in1k"
+    pretrained: true
+    fpn_dim: 128
+    fpn28_dim: 80
+    node_dim: 128
+    hidden_dim: 192
+    embed_dim: 64
+    lstm_hidden: 96
+    graph_layers: 2
+    dropout: 0.2
+    label_smoothing: 0.02
+    density_l1_reg: 0.01
+    weight_decay: 0.03
+    use_d4_nadir_aug: true
+    target_img_bs: 16
+    use_ema_eval: true
+    ema_decay: 0.992
+    use_temp_scaling: true
+    img_size: 224
+    edge_friendly: true
+    reference: "FloodGraph-Atto (4.28M, LayerNorm backbone, no KD, Jetson-ready): ConvNeXt-Atto + TS-LEP + 6x6 EGR + DPC + UARC + D4 nadir aug"
+    recommended_recipe:
+      epochs: 50
+      batch_size: 32
+      eval_batch_size: 64
+      grad_accum_steps: 1
+      lr: 4.0e-4
+      source: "FloodGraph V2 recipe (50 ep, target_img_bs=16, AdamW lr=4e-4, wd=0.03, ls=0.02, D4 nadir aug)"
+
+  floodgraph_repvit:
+    group: "proposed"
+    display_name: "FloodGraph-RepViT: RepViT-M0.9 + TS-LEP + 6x6 EGR + DPC + UARC (~5.6M, no KD)"
+    backend: "floodgraph"
+    vision_backbone: "repvit_m0_9.dist_450e_in1k"
+    pretrained: true
+    fpn_dim: 128
+    fpn28_dim: 80
+    node_dim: 128
+    hidden_dim: 192
+    embed_dim: 64
+    lstm_hidden: 96
+    graph_layers: 2
+    dropout: 0.2
+    label_smoothing: 0.02
+    density_l1_reg: 0.01
+    weight_decay: 0.03
+    use_d4_nadir_aug: true
+    target_img_bs: 16
+    use_ema_eval: true
+    ema_decay: 0.992
+    use_temp_scaling: true
+    img_size: 224
+    edge_friendly: true
+    reference: "FloodGraph-RepViT (5.63M, reparameterizable TensorRT backbone, no KD): RepViT-M0.9 + TS-LEP + 6x6 EGR + DPC + UARC + D4 nadir aug"
+    recommended_recipe:
+      epochs: 50
+      batch_size: 32
+      eval_batch_size: 64
+      grad_accum_steps: 1
+      lr: 4.0e-4
+      source: "FloodGraph V2 recipe (50 ep, target_img_bs=16, AdamW lr=4e-4, wd=0.03, ls=0.02, D4 nadir aug)"
 
   # --- Official Vendored Published Baselines (adapted verbatim from official repos!) ---
   # See src/floodvqa/third_party/THIRD_PARTY_NOTICES.md for pinned commits & licenses.

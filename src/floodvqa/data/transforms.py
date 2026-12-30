@@ -54,11 +54,18 @@ def gpu_batch_transform(
     imgs_uint8,
     train: bool = False,
     flip_p: float = 0.5,
+    vflip_p: float = 0.0,
+    rot90: bool = False,
     brightness: float = 0.15,
     contrast: float = 0.15,
     saturation: float = 0.10,
+    noise_std: float = 0.0,
 ):
-    """Vectorized device-side augmentation + ImageNet normalization on (B, 3, H, W) uint8/float tensor."""
+    """Vectorized device-side augmentation + ImageNet normalization on (B, 3, H, W) uint8/float tensor.
+
+    Set `vflip_p=0.5, rot90=True` for strictly top-down nadir UAV imagery (D4 dihedral group = 8x exact
+    count-preserving views, zero cropping). Keep defaults (`vflip_p=0.0, rot90=False`) for oblique drone scenes.
+    """
     import torch
 
     x = imgs_uint8.to(dtype=torch.float32)
@@ -71,6 +78,15 @@ def gpu_batch_transform(
         if flip_p > 0.0:
             flip_mask = torch.rand(bsz, 1, 1, 1, device=dev) < flip_p
             x = torch.where(flip_mask, x.flip(-1), x)
+        if vflip_p > 0.0:
+            vflip_mask = torch.rand(bsz, 1, 1, 1, device=dev) < vflip_p
+            x = torch.where(vflip_mask, x.flip(-2), x)
+        if rot90:
+            k_vals = torch.randint(0, 4, (bsz,), device=dev)
+            for k in (1, 2, 3):
+                m = k_vals == k
+                if m.any():
+                    x[m] = torch.rot90(x[m], k=k, dims=(-2, -1))
         if brightness > 0.0:
             bf = 1.0 + (torch.rand(bsz, 1, 1, 1, device=dev) * 2.0 - 1.0) * brightness
             x = (x * bf).clamp_(0.0, 1.0)
@@ -82,6 +98,8 @@ def gpu_batch_transform(
             sf = 1.0 + (torch.rand(bsz, 1, 1, 1, device=dev) * 2.0 - 1.0) * saturation
             lum = 0.2989 * x[:, 0:1] + 0.5870 * x[:, 1:2] + 0.1140 * x[:, 2:3]
             x = ((x - lum) * sf + lum).clamp_(0.0, 1.0)
+        if noise_std > 0.0:
+            x = (x + torch.randn_like(x) * noise_std).clamp_(0.0, 1.0)
 
     mean = torch.tensor(_IMAGENET_MEAN, dtype=x.dtype, device=dev).view(1, 3, 1, 1)
     std = torch.tensor(_IMAGENET_STD, dtype=x.dtype, device=dev).view(1, 3, 1, 1)

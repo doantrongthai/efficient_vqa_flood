@@ -1495,7 +1495,7 @@ def test_edge_ss_v3_fpn28_bayes_ordinal_cal(tmp_path: Path):
     assert s["train_info"]["use_count_to_cls"] is True
     assert s["train_info"]["use_ordinal_density"] is True
     assert s["train_info"]["use_ema_eval"] is True
-    assert 0.5 <= s["train_info"]["temperature"] <= 4.0
+    assert 1.0 <= s["train_info"]["temperature"] <= 4.0
     assert s["train_info"]["history"][-1]["kw"]["cls"] <= 2.05
     assert s["metrics"]["consistency"]["rule_flooded_le_total_rate"] == 1.0
 
@@ -1525,11 +1525,16 @@ def test_edge_ss_v3_fpn28_bayes_ordinal_cal(tmp_path: Path):
 
 def test_floodgraph_nano_end_to_end(tmp_path: Path):
     """Verify FloodGraph-Nano (TS-LEP 28x28 + 6x6 EGR + DPC + UARC) shapes, interpretability, exact conservation & reload."""
+    from floodvqa.data.transforms import gpu_batch_transform
     from floodvqa.models.floodgraph_nano import FloodGraphNanoNet
 
     ms = get_model_presets()
-    assert "floodgraph_nano" in ms and "floodgraph_mnv4" in ms
+    for k in ("floodgraph_nano", "floodgraph_mnv4", "floodgraph_atto", "floodgraph_repvit"):
+        assert k in ms
     assert "floodgraph" in list_registered_backends()
+
+    aug = gpu_batch_transform(torch.randint(0, 256, (6, 3, 224, 224), dtype=torch.uint8), train=True, vflip_p=0.5, rot90=True, noise_std=0.01)
+    assert aug.shape == (6, 3, 224, 224) and aug.dtype == torch.float32 and torch.isfinite(aug).all()
 
     net = FloodGraphNanoNet(vocab_size=24, num_classes=6, vision_backbone="tiny_cnn", pretrained=False, max_count_bin=40).eval()
     with torch.no_grad():
@@ -1579,7 +1584,7 @@ def test_floodgraph_nano_end_to_end(tmp_path: Path):
     assert s["efficiency"]["params_total_m"] < 2.0
     assert s["train_info"]["kd_mode"] == "off_single_stage"
     assert s["metrics"]["consistency"]["rule_flooded_le_total_rate"] == 1.0
-    assert 0.5 <= s["train_info"]["temperature"] <= 4.0
+    assert 1.0 <= s["train_info"]["temperature"] <= 4.0
 
     cfg_r = ExperimentConfig(
         dataset_name="aifloodsense",
