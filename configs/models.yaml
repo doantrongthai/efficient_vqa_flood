@@ -1002,6 +1002,50 @@ models:
           lr: 4.0e-4
           source: "FloodGraph-HR@320 AIFloodSense (75 ep)"
 
+  floodgraph_hr_femto_320:
+    group: "proposed"
+    display_name: "FloodGraph-HR-Femto@320: ConvNeXtV1-Femto 320px 80x80 (5.8M, no KD)"
+    backend: "floodgraph_hr"
+    vision_backbone: "convnext_femto.d1_in1k"
+    pretrained: true
+    fpn_dim: 128
+    s8_dim: 80
+    s4_dim: 48
+    node_dim: 128
+    hidden_dim: 192
+    embed_dim: 64
+    lstm_hidden: 96
+    graph_layers: 2
+    dropout: 0.2
+    label_smoothing: 0.02
+    density_l1_reg: 0.01
+    tail_alpha: 0.50
+    count_gauss_sigma: 0.55
+    weight_decay: 0.03
+    use_d4_nadir_aug: true
+    target_img_bs: 16
+    use_ema_eval: true
+    ema_decay: 0.992
+    use_temp_scaling: true
+    img_size: 320
+    edge_friendly: true
+    reference: "Direct 320px upgrade of 84.40% FloodGraph-HR-Femto: Stride-4 80x80 (6,400 cells!) + peak + GaussCE (5.77M, no KD)"
+    recommended_recipe:
+      epochs: 55
+      batch_size: 32
+      eval_batch_size: 64
+      grad_accum_steps: 1
+      lr: 3.5e-4
+      source: "FloodGraph-HR-Femto@320 (55 ep FloodNet / 75 ep AIFloodSense, img_bs=16, lr=3.5e-4)"
+      by_dataset:
+        aifloodsense:
+          epochs: 75
+          batch_size: 32
+          eval_batch_size: 64
+          grad_accum_steps: 1
+          lr: 3.5e-4
+          source: "FloodGraph-HR-Femto@320 AIFloodSense (75 ep)"
+
   # --- Tier 2H: Max-Accuracy FloodGraph-HR V2 (ConvNeXtV2 FCMAE + GRN & RepViT@320, NO KD) ---
   floodgraph_hr_v2_femto:
     group: "proposed"
@@ -1036,16 +1080,16 @@ models:
       batch_size: 32
       eval_batch_size: 64
       grad_accum_steps: 1
-      lr: 4.0e-4
-      source: "FloodGraph-HR-V2 recipe (55 ep FloodNet / 75 ep AIFloodSense, img_bs=16, lr=4e-4)"
+      lr: 1.2e-4
+      source: "FloodGraph-HR-V2 GRN-safe LR (55 ep FloodNet / 75 ep AIFloodSense, img_bs=16, lr=1.2e-4)"
       by_dataset:
         aifloodsense:
           epochs: 75
           batch_size: 32
           eval_batch_size: 64
           grad_accum_steps: 1
-          lr: 4.0e-4
-          source: "FloodGraph-HR-V2 AIFloodSense (75 ep)"
+          lr: 1.2e-4
+          source: "FloodGraph-HR-V2 AIFloodSense GRN-safe LR (75 ep)"
 
   floodgraph_hr_v2_femto_320:
     group: "proposed"
@@ -1080,16 +1124,16 @@ models:
       batch_size: 32
       eval_batch_size: 64
       grad_accum_steps: 1
-      lr: 4.0e-4
-      source: "FloodGraph-HR-V2@320 recipe (55 ep FloodNet / 75 ep AIFloodSense, img_bs=16, lr=4e-4)"
+      lr: 1.2e-4
+      source: "FloodGraph-HR-V2@320 GRN-safe LR (55 ep FloodNet / 75 ep AIFloodSense, img_bs=16, lr=1.2e-4)"
       by_dataset:
         aifloodsense:
           epochs: 75
           batch_size: 32
           eval_batch_size: 64
           grad_accum_steps: 1
-          lr: 4.0e-4
-          source: "FloodGraph-HR-V2@320 AIFloodSense (75 ep)"
+          lr: 1.2e-4
+          source: "FloodGraph-HR-V2@320 AIFloodSense GRN-safe LR (75 ep)"
 
   floodgraph_hr_v2_pico:
     group: "proposed"
@@ -1124,16 +1168,16 @@ models:
       batch_size: 32
       eval_batch_size: 64
       grad_accum_steps: 1
-      lr: 3.5e-4
-      source: "FloodGraph-HR-V2-Pico recipe (55 ep FloodNet / 75 ep AIFloodSense, img_bs=16, lr=3.5e-4, wd=0.04)"
+      lr: 1.2e-4
+      source: "FloodGraph-HR-V2-Pico GRN-safe LR (55 ep FloodNet / 75 ep AIFloodSense, img_bs=16, lr=1.2e-4, wd=0.04)"
       by_dataset:
         aifloodsense:
           epochs: 75
           batch_size: 32
           eval_batch_size: 64
           grad_accum_steps: 1
-          lr: 3.5e-4
-          source: "FloodGraph-HR-V2-Pico AIFloodSense (75 ep)"
+          lr: 1.2e-4
+          source: "FloodGraph-HR-V2-Pico AIFloodSense GRN-safe LR (75 ep)"
 
   floodgraph_hr_v2_nano_384:
     group: "proposed"
@@ -1168,16 +1212,16 @@ models:
       batch_size: 32
       eval_batch_size: 32
       grad_accum_steps: 1
-      lr: 2.5e-4
-      source: "FloodGraph-HR-V2-Nano@384 T4-safe recipe (50 ep FloodNet / 75 ep AIFloodSense, img_bs=12, eval_bs=32, lr=2.5e-4)"
+      lr: 1.0e-4
+      source: "FloodGraph-HR-V2-Nano@384 GRN-safe LR (50 ep FloodNet / 75 ep AIFloodSense, img_bs=12, eval_bs=32, lr=1e-4)"
       by_dataset:
         aifloodsense:
           epochs: 75
           batch_size: 32
           eval_batch_size: 32
           grad_accum_steps: 1
-          lr: 2.5e-4
-          source: "FloodGraph-HR-V2-Nano@384 AIFloodSense (75 ep)"
+          lr: 1.0e-4
+          source: "FloodGraph-HR-V2-Nano@384 AIFloodSense GRN-safe LR (75 ep)"
 
   floodgraph_hr_repvit_320:
     group: "proposed"
