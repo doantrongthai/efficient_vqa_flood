@@ -1720,6 +1720,7 @@ def test_floodgraph_hr_end_to_end(tmp_path: Path):
         out = net.predict_from_image_cache(net.encode_image_cache(pv), ids, mask, img_indices=img_idx)
     assert torch.allclose(out["pred_total"], out["pred_flooded"] + out["pred_non_flooded"], atol=1e-5)
     assert out["pred_total"].mean().item() < 15.0
+    assert (out["alg_counts"] <= 40.0).all()
 
     aifs_dir = tmp_path / "aifs_hr"
     rows = []

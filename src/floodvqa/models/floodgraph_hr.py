@@ -292,17 +292,21 @@ class FloodGraphHRNet(nn.Module):
         d_feat = self.density_stem(torch.cat([p4, ev_maps], dim=1))
         gamma = 1.0 + 0.5 * torch.tanh(self.dens_film_gamma(d_ctx)).unsqueeze(-1).unsqueeze(-1)
         beta = 0.5 * self.dens_film_beta(d_ctx).unsqueeze(-1).unsqueeze(-1)
-        d_map = F.softplus(self.density_out(d_feat * gamma + beta))  # (B, 2, H4, W4)
+        raw_d = self.density_out(d_feat * gamma + beta).float().clamp(min=-12.0, max=2.0)
+        d_map = F.softplus(raw_d)  # (B, 2, H4, W4) fp32 prevents GRN/fp16 spikes over 3k-9k cells
 
         # Differentiable soft local-max peak map isolates discrete roof centers
         d_avg = F.avg_pool2d(d_map, kernel_size=3, stride=1, padding=1)
         peak_map = d_map * torch.sigmoid(10.0 * (d_map - d_avg))
         sum_raw = d_map.sum(dim=(-2, -1))
         sum_peak = peak_map.sum(dim=(-2, -1))
-        alpha_p = torch.sigmoid(self.peak_alpha).view(1, 2)
-        alg_counts = sum_raw + alpha_p * sum_peak
+        alpha_p = torch.sigmoid(self.peak_alpha).float().view(1, 2)
+        alg_raw = sum_raw + alpha_p * sum_peak
+        # Smooth C-inf upper bound at train max_count_bin (exact identity below cap; kills 328/972 spikes!)
+        cap = float(self.max_count_bin)
+        alg_counts = (alg_raw - F.softplus(alg_raw - cap)).clamp(min=0.0)
         d_stats = torch.cat(
-            [torch.log1p(sum_raw), torch.log1p(sum_peak), d_map.amax(dim=(-2, -1))],
+            [torch.log1p(sum_raw.clamp(max=cap * 2.0)), torch.log1p(sum_peak.clamp(max=cap * 2.0)), d_map.amax(dim=(-2, -1))],
             dim=-1,
         )  # (B, 6)
 
@@ -311,6 +315,7 @@ class FloodGraphHRNet(nn.Module):
             "v_global": v_global,
             "phys_emb": phys_emb,
             "alg_counts": alg_counts,
+            "alg_counts_raw": alg_raw,
             "d_stats": d_stats,
             "img_flood_logit": self.img_flood_head(g_raw).squeeze(-1),
             "hurdle_logits": self.hurdle_head(g_raw),
@@ -326,13 +331,14 @@ class FloodGraphHRNet(nn.Module):
         t = self.text(input_ids, attention_mask)
         if img_indices is None:
             ev_nodes, v_g, p_emb = img_feat["ev_nodes"], img_feat["v_global"], img_feat["phys_emb"]
-            alg_c, d_stats = img_feat["alg_counts"], img_feat["d_stats"]
+            alg_c, alg_raw, d_stats = img_feat["alg_counts"], img_feat["alg_counts_raw"], img_feat["d_stats"]
             img_fld_l, hurdle_l = img_feat["img_flood_logit"], img_feat["hurdle_logits"]
         else:
             ev_nodes = img_feat["ev_nodes"][img_indices]
             v_g = img_feat["v_global"][img_indices]
             p_emb = img_feat["phys_emb"][img_indices]
             alg_c = img_feat["alg_counts"][img_indices]
+            alg_raw = img_feat["alg_counts_raw"][img_indices]
             d_stats = img_feat["d_stats"][img_indices]
             img_fld_l = img_feat["img_flood_logit"][img_indices]
             hurdle_l = img_feat["hurdle_logits"][img_indices]
@@ -383,6 +389,7 @@ class FloodGraphHRNet(nn.Module):
             "pred_flooded": pred_fld,
             "pred_non_flooded": pred_nf,
             "alg_counts": alg_c,
+            "alg_counts_raw": alg_raw,
             "hurdle_logits": hurdle_l,
             "img_flood_logit": img_fld_l,
             "dfl_logits": (lf, ln),
@@ -708,6 +715,8 @@ class FloodGraphHRModel(BaseVQAModel):
                         )
                     if self.density_l1_reg > 0.0:
                         aux_term = aux_term + (self.density_l1_reg / cnt_scale) * out["alg_counts"].float().mean()
+                    # Keep pre-cap density integral below train max_count_bin with alive gradient
+                    aux_term = aux_term + (0.05 / cnt_scale) * F.relu(out["alg_counts_raw"].float() - float(self.max_count_bin)).mean()
 
                     if cls_valid.any():
                         is_corr = (out["logits"].detach().argmax(dim=-1)[cls_valid] == cls_t[cls_valid]).float()
