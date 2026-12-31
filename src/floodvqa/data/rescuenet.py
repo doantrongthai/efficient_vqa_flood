@@ -28,6 +28,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -268,6 +269,83 @@ def _extract_prepacked_zip(zip_path: Path, root: Path) -> bool:
         return False
 
 
+class _ZipSubFile:
+    """Zero-copy seekable view over a ZIP_STORED nested archive inside a raw zip file."""
+
+    def __init__(self, fp, offset: int, size: int):
+        self._fp = fp
+        self._offset = offset
+        self._size = size
+        self._pos = 0
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def tell(self) -> int:
+        return self._pos
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        if whence == io.SEEK_SET:
+            new_pos = offset
+        elif whence == io.SEEK_CUR:
+            new_pos = self._pos + offset
+        elif whence == io.SEEK_END:
+            new_pos = self._size + offset
+        else:
+            raise ValueError(f"Unsupported whence: {whence}")
+        self._pos = max(0, min(self._size, new_pos))
+        return self._pos
+
+    def read(self, n: int = -1) -> bytes:
+        rem = self._size - self._pos
+        if rem <= 0:
+            return b""
+        to_read = rem if (n is None or n < 0) else min(n, rem)
+        self._fp.seek(self._offset + self._pos)
+        data = self._fp.read(to_read)
+        self._pos += len(data)
+        return data
+
+
+def _is_ignored_image_path(path_str: str) -> bool:
+    if "__MACOSX" in path_str or path_str.endswith("/"):
+        return True
+    p = Path(path_str)
+    low_parts = [part.lower() for part in p.parts]
+    if any(k in low_parts for k in ("mask", "masks", "label", "labels", "segmentation", "seg", "color_mask", "lab")):
+        return True
+    low_stem = p.stem.lower()
+    if any(tok in low_stem for tok in ("_mask", "mask_", "_lab", "color_mask", "_seg")):
+        return True
+    return False
+
+
+def _index_zip_images(z: zipfile.ZipFile) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """Map lowercase basename, exact stem, and leading numeric ID -> member name."""
+    by_name: Dict[str, str] = {}
+    by_stem: Dict[str, str] = {}
+    for m in z.namelist():
+        if _is_ignored_image_path(m):
+            continue
+        p = Path(m)
+        if p.suffix not in _IMG_EXTS:
+            continue
+        by_name.setdefault(p.name.lower(), m)
+        stem_l = p.stem.lower()
+        by_stem.setdefault(stem_l, m)
+        num_m = re.match(r"^(\d+)(?:[_\-].*)?$", stem_l)
+        if num_m:
+            by_stem.setdefault(num_m.group(1), m)
+    return by_name, by_stem
+
+
+def _lookup_image_member(ref: str, stem: str, by_name: Dict[str, str], by_stem: Dict[str, str]) -> Optional[str]:
+    return by_name.get(Path(ref).name.lower()) or by_stem.get(stem.lower())
+
+
 def _build_from_raw_zip(raw_zip: Path, root: Path, prepack_size: int = 448) -> List[Dict[str, Any]]:
     img_root = ensure_dir(root / "images")
     with zipfile.ZipFile(raw_zip, "r") as zf:
@@ -276,46 +354,110 @@ def _build_from_raw_zip(raw_zip: Path, root: Path, prepack_size: int = 448) -> L
             raise RuntimeError(
                 f"RescueNet-VQA zip {raw_zip} missing train/test annotation JSONs. Found splits: {sorted(split_rows.keys())}"
             )
-        # Build image member lookup (basename & stem, case-insensitive, skipping masks)
-        by_name: Dict[str, str] = {}
-        by_stem: Dict[str, str] = {}
-        for m in zf.namelist():
-            if "__MACOSX" in m or m.endswith("/"):
-                continue
-            p = Path(m)
-            if p.suffix not in _IMG_EXTS:
-                continue
-            low_parts = [part.lower() for part in p.parts]
-            if any(k in low_parts for k in ("mask", "masks", "label", "labels", "segmentation", "seg")):
-                continue
-            by_name.setdefault(p.name.lower(), m)
-            by_stem.setdefault(p.stem.lower(), m)
 
-        # Deduplicate resizing work per (split, image_stem)
-        saved_paths: Dict[Tuple[str, str], str] = {}
-        records: List[Dict[str, Any]] = []
-        missing_imgs = set()
-
+        # Build needed (split, stem) -> ref list
+        needed_by_split: Dict[str, Dict[str, str]] = {}
+        total_needed = 0
         for sp in ("train", "val", "test"):
             rows = split_rows.get(sp, [])
             if not rows:
                 continue
-            unique_refs: Dict[str, str] = {}
+            uniq: Dict[str, str] = {}
             for r in rows:
-                unique_refs.setdefault(r["image_stem"], r["image_ref"])
-            for stem, ref in tqdm(unique_refs.items(), desc=f"Resize RescueNet [{sp}] -> {prepack_size}px"):
-                member = by_name.get(Path(ref).name.lower()) or by_stem.get(stem.lower())
-                if member is None:
-                    missing_imgs.add((sp, ref))
-                    continue
-                out_path = img_root / sp / f"{stem}.jpg"
-                if _save_resized_rgb(zf.read(member), out_path, max_side=prepack_size):
-                    saved_paths[(sp, stem)] = str(out_path)
+                uniq.setdefault(r["image_stem"], r["image_ref"])
+            needed_by_split[sp] = uniq
+            total_needed += len(uniq)
 
-            for r in rows:
+        saved_paths: Dict[Tuple[str, str], str] = {}
+
+        # Pass 1: Direct images inside outer zip
+        by_name, by_stem = _index_zip_images(zf)
+        if by_stem:
+            for sp, uniq in needed_by_split.items():
+                for stem, ref in tqdm(uniq.items(), desc=f"Resize RescueNet [{sp}] -> {prepack_size}px"):
+                    member = _lookup_image_member(ref, stem, by_name, by_stem)
+                    if member is None:
+                        continue
+                    out_path = img_root / sp / f"{stem}.jpg"
+                    if _save_resized_rgb(zf.read(member), out_path, max_side=prepack_size):
+                        saved_paths[(sp, stem)] = str(out_path)
+
+        # Pass 2: Nested image zip archives (e.g. Images/train.zip, Images.zip, RescueNet.zip)
+        if len(saved_paths) < total_needed:
+            nested_zips = [
+                zi for zi in zf.infolist()
+                if not zi.is_dir()
+                and "__MACOSX" not in zi.filename
+                and zi.filename.lower().endswith(".zip")
+                and Path(zi.filename).name.lower() != "data.zip"
+                and not any(k in zi.filename.lower() for k in ("mask", "label", "seg"))
+                and zi.file_size > 1024
+            ]
+            if nested_zips:
+                print(
+                    f"[RescueNet-VQA] Scanning {len(nested_zips)} nested archive(s): "
+                    f"{[(zi.filename, round(zi.file_size / (1024**2), 1)) for zi in nested_zips[:10]]}"
+                )
+            with raw_zip.open("rb") as raw_fp:
+                for zi in nested_zips:
+                    if len(saved_paths) >= total_needed:
+                        break
+                    tmp_nested: Optional[Path] = None
+                    try:
+                        if zi.compress_type == zipfile.ZIP_STORED and zi.file_size == zi.compress_size:
+                            raw_fp.seek(zi.header_offset + 26)
+                            fnlen, exlen = struct.unpack("<HH", raw_fp.read(4))
+                            data_offset = zi.header_offset + 30 + fnlen + exlen
+                            sub_src = _ZipSubFile(raw_fp, data_offset, zi.file_size)
+                            nz_ctx = zipfile.ZipFile(sub_src, "r")
+                        else:
+                            tmp_nested = root / "_tmp_nested_imgs.zip"
+                            with zf.open(zi, "r") as src_f, tmp_nested.open("wb") as dst_f:
+                                shutil.copyfileobj(src_f, dst_f, length=16 * 1024 * 1024)
+                            nz_ctx = zipfile.ZipFile(tmp_nested, "r")
+
+                        with nz_ctx as nz:
+                            n_by_name, n_by_stem = _index_zip_images(nz)
+                            print(f"[RescueNet-VQA] Nested {zi.filename}: indexed {len(n_by_name)} image(s)")
+                            for sp, uniq in needed_by_split.items():
+                                rem_items = [(st, rf) for st, rf in uniq.items() if (sp, st) not in saved_paths]
+                                if not rem_items:
+                                    continue
+                                hits = [
+                                    (st, _lookup_image_member(rf, st, n_by_name, n_by_stem))
+                                    for st, rf in rem_items
+                                ]
+                                hits = [(st, mb) for st, mb in hits if mb is not None]
+                                if not hits:
+                                    continue
+                                for st, mb in tqdm(hits, desc=f"Resize {Path(zi.filename).name} [{sp}] -> {prepack_size}px"):
+                                    out_path = img_root / sp / f"{st}.jpg"
+                                    if _save_resized_rgb(nz.read(mb), out_path, max_side=prepack_size):
+                                        saved_paths[(sp, st)] = str(out_path)
+                    except Exception as e:
+                        print(f"[RescueNet-VQA] WARN: failed reading nested archive {zi.filename}: {e}")
+                    finally:
+                        if tmp_nested is not None and tmp_nested.exists():
+                            try:
+                                tmp_nested.unlink()
+                            except Exception:
+                                pass
+
+        if not saved_paths:
+            sample_entries = [(zi.filename, round(zi.file_size / (1024**2), 2)) for zi in zf.infolist()[:30]]
+            raise RuntimeError(
+                f"RescueNet-VQA matched 0/{total_needed} images in {raw_zip}!\n"
+                f"First 30 zip entries (name, MB): {sample_entries}"
+            )
+
+        records: List[Dict[str, Any]] = []
+        missing_imgs = set()
+        for sp in ("train", "val", "test"):
+            for r in split_rows.get(sp, []):
                 key = (sp, r["image_stem"])
                 img_p = saved_paths.get(key)
                 if img_p is None:
+                    missing_imgs.add((sp, r["image_ref"]))
                     continue
                 rel = Path(img_p).relative_to(root).as_posix()
                 records.append(

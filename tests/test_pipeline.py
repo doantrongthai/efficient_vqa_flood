@@ -1821,7 +1821,14 @@ def test_rescuenet_zip_loader_and_binned_counts(tmp_path: Path):
         Image.new("RGB", (640, 480), color=color).save(buf, format="JPEG")
         return buf.getvalue()
 
-    with zipfile.ZipFile(raw_zip, "w") as zf:
+    img_zip_buf = io.BytesIO()
+    with zipfile.ZipFile(img_zip_buf, "w", compression=zipfile.ZIP_STORED) as iz:
+        for iid, col in ((1001, (10, 20, 30)), (1002, (40, 50, 60)), (1003, (70, 80, 90)), (1004, (100, 110, 120)), (1005, (130, 140, 150)), (2001, (160, 170, 180)), (3001, (190, 200, 210)), (3002, (220, 230, 240))):
+            suffix = "_orig" if iid == 1001 else ""
+            iz.writestr(f"Images/{iid}{suffix}.jpg", _jpg_bytes(col))
+        iz.writestr("Images/1001_mask.png", _jpg_bytes((0, 0, 0)))
+
+    with zipfile.ZipFile(raw_zip, "w", compression=zipfile.ZIP_STORED) as zf:
         zf.writestr("data.zip", nested_buf.getvalue())
         zf.writestr("data/label_to_class.json", json.dumps({"0": "5-10", "1": "10+"}))
         zf.writestr(
@@ -1834,8 +1841,7 @@ def test_rescuenet_zip_loader_and_binned_counts(tmp_path: Path):
                 ]
             ),
         )
-        for iid, col in ((1001, (10, 20, 30)), (1002, (40, 50, 60)), (1003, (70, 80, 90)), (1004, (100, 110, 120)), (1005, (130, 140, 150)), (2001, (160, 170, 180)), (3001, (190, 200, 210)), (3002, (220, 230, 240))):
-            zf.writestr(f"Images/{iid}.jpg", _jpg_bytes(col))
+        zf.writestr("Images/images.zip", img_zip_buf.getvalue())
 
     splits = load_rescuenet(cache_dir=tmp_path / "rn_cache", local_dir=raw_zip, prepack_size=320)
     assert len(splits["train"]) == 9 and len(splits["val"]) == 2 and len(splits["test"]) == 3
