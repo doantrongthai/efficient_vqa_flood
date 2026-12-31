@@ -496,13 +496,14 @@ def load_rescuenet(
     records = _build_from_raw_zip(raw_zip, root, prepack_size=prepack_size)
     print(f"[RescueNet-VQA] Parsed & resized {len(records)} QA pairs -> {idx_file}")
 
-    # Auto-save compact cache to Google Drive on Colab so future runtimes skip 23.7 GB download!
-    drive_base = Path("/content/drive/MyDrive/efficient_vqa_flood")
-    if drive_base.exists():
-        try:
-            _pack_drive_cache(root, drive_base / "data_cache" / "rescuenet_448.zip")
-        except Exception as e:
-            print(f"[RescueNet-VQA] WARN: could not save compact cache to Drive: {e}")
+    # Save compact cache to Google Drive only if explicitly opted in via RESCUENET_SAVE_DRIVE_CACHE=1
+    if os.environ.get("RESCUENET_SAVE_DRIVE_CACHE") == "1":
+        drive_base = Path("/content/drive/MyDrive/efficient_vqa_flood")
+        if drive_base.exists():
+            try:
+                _pack_drive_cache(root, drive_base / "data_cache" / "rescuenet_448.zip")
+            except Exception as e:
+                print(f"[RescueNet-VQA] WARN: could not save compact cache to Drive: {e}")
 
     if not keep_raw and raw_zip.exists():
         try:
