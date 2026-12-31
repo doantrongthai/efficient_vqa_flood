@@ -913,6 +913,13 @@ models:
           grad_accum_steps: 1
           lr: 4.0e-4
           source: "FloodGraph-HR AIFloodSense (75 ep)"
+        rescuenet:
+          epochs: 35
+          batch_size: 32
+          eval_batch_size: 64
+          grad_accum_steps: 1
+          lr: 4.0e-4
+          source: "FloodGraph-HR RescueNet-VQA (35 ep, Multi-Q, img_bs=16)"
 
   floodgraph_hr_pico:
     group: "proposed"
@@ -1045,6 +1052,13 @@ models:
           grad_accum_steps: 1
           lr: 3.5e-4
           source: "FloodGraph-HR-Femto@320 AIFloodSense (75 ep)"
+        rescuenet:
+          epochs: 35
+          batch_size: 32
+          eval_batch_size: 64
+          grad_accum_steps: 1
+          lr: 3.5e-4
+          source: "FloodGraph-HR-Femto@320 RescueNet-VQA (35 ep, Multi-Q, img_bs=16)"
 
   # --- Tier 2H: Max-Accuracy FloodGraph-HR V2 (ConvNeXtV2 FCMAE + GRN & RepViT@320, NO KD) ---
   floodgraph_hr_v2_femto:
@@ -1090,6 +1104,13 @@ models:
           grad_accum_steps: 1
           lr: 1.2e-4
           source: "FloodGraph-HR-V2 AIFloodSense GRN-safe LR (75 ep)"
+        rescuenet:
+          epochs: 35
+          batch_size: 32
+          eval_batch_size: 64
+          grad_accum_steps: 1
+          lr: 1.2e-4
+          source: "FloodGraph-HR-V2 RescueNet-VQA GRN-safe LR (35 ep, Multi-Q)"
 
   floodgraph_hr_v2_femto_320:
     group: "proposed"
@@ -1134,6 +1155,13 @@ models:
           grad_accum_steps: 1
           lr: 1.2e-4
           source: "FloodGraph-HR-V2@320 AIFloodSense GRN-safe LR (75 ep)"
+        rescuenet:
+          epochs: 35
+          batch_size: 32
+          eval_batch_size: 64
+          grad_accum_steps: 1
+          lr: 1.2e-4
+          source: "FloodGraph-HR-V2@320 RescueNet-VQA GRN-safe LR (35 ep, Multi-Q)"
 
   floodgraph_hr_v2_pico:
     group: "proposed"
@@ -1286,6 +1314,14 @@ models:
       grad_accum_steps: 1
       lr: 3.0e-4
       source: "Kane & Khose 2022 (arXiv:2205.15025): Adam, lr=3e-4, bs=128, ep=100"
+      by_dataset:
+        rescuenet:
+          epochs: 40
+          batch_size: 128
+          eval_batch_size: 64
+          grad_accum_steps: 1
+          lr: 3.0e-4
+          source: "Kane2022 CNX-L RescueNet-VQA T4 budget (40 ep, bs=128, lr=3e-4)"
 
   kane2022_r50_mul:
     group: "official_baseline"
@@ -1304,6 +1340,14 @@ models:
       grad_accum_steps: 1
       lr: 3.0e-4
       source: "Kane & Khose 2022 (arXiv:2205.15025): Adam, lr=3e-4, bs=128, ep=100"
+      by_dataset:
+        rescuenet:
+          epochs: 40
+          batch_size: 128
+          eval_batch_size: 64
+          grad_accum_steps: 1
+          lr: 3.0e-4
+          source: "Kane2022 R50 RescueNet-VQA T4 budget (40 ep, bs=128, lr=3e-4)"
 
   kane2022_cnx_cat:
     group: "official_baseline"
@@ -1369,6 +1413,14 @@ models:
       grad_accum_steps: 1
       lr: 1.0e-4
       source: "MILVLG/openvqa MFB defaults (bs=64, lr=1e-4) extended to 40 ep for smaller flood datasets"
+      by_dataset:
+        rescuenet:
+          epochs: 25
+          batch_size: 64
+          eval_batch_size: 64
+          grad_accum_steps: 1
+          lr: 1.0e-4
+          source: "MILVLG/openvqa MFB RescueNet-VQA T4 budget (25 ep, bs=64, lr=1e-4)"
 
   mfh_coatt_official:
     group: "official_baseline"

@@ -1780,3 +1780,97 @@ def test_floodgraph_hr_end_to_end(tmp_path: Path):
     )
     sr = run_experiment(cfg_r)
     assert sr["metrics"]["overall_accuracy"] == s["metrics"]["overall_accuracy"]
+
+def test_rescuenet_zip_loader_and_binned_counts(tmp_path: Path):
+    import io
+    import zipfile
+
+    from floodvqa.data.rescuenet import load_rescuenet
+
+    raw_zip = tmp_path / "RescueNet-VQA.zip"
+    nested_buf = io.BytesIO()
+    with zipfile.ZipFile(nested_buf, "w") as nz:
+        nz.writestr(
+            "data/train_annotations.json",
+            json.dumps(
+                [
+                    {"Image_ID": 1001, "Question": "How many buildings?", "Ground_Truth": "5-10", "Question_Type": "Simple_Counting"},
+                    {"Image_ID": 1001, "Question": "How many damaged buildings?", "Ground_Truth": "10+", "Question_Type": "Complex_Counting"},
+                    {"Image_ID": 1002, "Question": "Are there destroyed buildings?", "Ground_Truth": "yes", "Question_Type": "Building_Condition_Recognition"},
+                    {"Image_ID": 1002, "Question": "What is the condition of road?", "Ground_Truth": "Covered in Debris", "Question_Type": "Road_Condition_Recognition"},
+                    {"Image_ID": 1003, "Question": "Level of damage?", "Ground_Truth": "Major Damage", "Question_Type": "Level_of_Damage"},
+                    {"Image_ID": 1003, "Question": "Need urgent recovery?", "Ground_Truth": "no", "Question_Type": "Risk_Assessment"},
+                    {"Image_ID": 1004, "Question": "How dense is the area?", "Ground_Truth": "high", "Question_Type": "Density_Estimation"},
+                    {"Image_ID": 1004, "Question": "Damage of largest building?", "Ground_Truth": "no damaged buildings/houses", "Question_Type": "Positional"},
+                    {"Image_ID": 1005, "Question": "Change in building count?", "Ground_Truth": "yes", "Question_Type": "Change_Detection"},
+                ]
+            ),
+        )
+        nz.writestr(
+            "data/val_annotations.json",
+            json.dumps(
+                [
+                    {"Image_ID": 2001, "Question": "How many buildings?", "Ground_Truth": "5-10", "Question_Type": "Simple_Counting"},
+                    {"Image_ID": 2001, "Question": "Level of damage?", "Ground_Truth": "Minor Damage", "Question_Type": "Level_of_Damage"},
+                ]
+            ),
+        )
+
+    def _jpg_bytes(color):
+        buf = io.BytesIO()
+        Image.new("RGB", (640, 480), color=color).save(buf, format="JPEG")
+        return buf.getvalue()
+
+    with zipfile.ZipFile(raw_zip, "w") as zf:
+        zf.writestr("data.zip", nested_buf.getvalue())
+        zf.writestr("data/label_to_class.json", json.dumps({"0": "5-10", "1": "10+"}))
+        zf.writestr(
+            "data/test_annotations.json",
+            json.dumps(
+                [
+                    {"Image_ID": 3001, "Question": "How many buildings?", "Ground_Truth": "5-10", "Question_Type": "Simple_Counting"},
+                    {"Image_ID": 3001, "Question": "How many buildings are damaged?", "Ground_Truth": "10+", "Question_Type": "Complex_Counting"},
+                    {"Image_ID": 3002, "Question": "Level of damage?", "Ground_Truth": "Major Damage", "Question_Type": "Level_of_Damage"},
+                ]
+            ),
+        )
+        for iid, col in ((1001, (10, 20, 30)), (1002, (40, 50, 60)), (1003, (70, 80, 90)), (1004, (100, 110, 120)), (1005, (130, 140, 150)), (2001, (160, 170, 180)), (3001, (190, 200, 210)), (3002, (220, 230, 240))):
+            zf.writestr(f"Images/{iid}.jpg", _jpg_bytes(col))
+
+    splits = load_rescuenet(cache_dir=tmp_path / "rn_cache", local_dir=raw_zip, prepack_size=320)
+    assert len(splits["train"]) == 9 and len(splits["val"]) == 2 and len(splits["test"]) == 3
+    answers = {s.answer for s in splits["train"]}
+    assert "5-10" in answers and "10+" in answers
+    assert "covered in debris" in answers and "major damage" in answers
+    assert "no damaged buildings/houses" in answers
+    assert all((not s.is_counting and s.answer_num is None) for s in splits["train"] + splits["test"])
+    cats = {s.category for s in splits["train"]}
+    assert {"simple_counting", "complex_counting", "building_condition", "road_condition", "level_of_damage", "risk_assessment", "density_estimation", "positional", "change_detection"} == cats
+    with Image.open(splits["train"][0].image_path) as im:
+        assert max(im.size) == 320
+
+    cfg = ExperimentConfig(
+        dataset_name="rescuenet",
+        model_name="floodgraph_hr_femto_320",
+        run_mode="train_and_eval",
+        use_cv=None,
+        exp_name="rn_hr_smoke",
+        local_dataset_dir=str(tmp_path / "rn_cache" / "rescuenet"),
+        output_root=str(tmp_path / "out_rn"),
+        data_root=str(tmp_path / "data_rn"),
+        epochs=1,
+        batch_size=4,
+        eval_batch_size=4,
+        bootstrap_iters=20,
+        profile_warmup=1,
+        profile_iters=1,
+        save_checkpoint=False,
+        save_plots=False,
+        save_env_freeze=False,
+        device="cpu",
+        model_overrides={"vision_backbone": "tiny_cnn", "pretrained": False},
+    )
+    sr = run_experiment(cfg)
+    assert sr["metrics"]["counting"].get("rmse") is None
+    assert sr["metrics"]["counting"]["n"] == 0
+    assert sr["metrics"]["n_total"] == 3

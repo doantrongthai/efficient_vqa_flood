@@ -12,6 +12,7 @@ import numpy as np
 from floodvqa.config import ExperimentConfig, get_dataset_presets
 from floodvqa.data.aifloodsense import load_aifloodsense
 from floodvqa.data.floodnet import load_floodnet_ljx620, load_floodnet_local
+from floodvqa.data.rescuenet import DEFAULT_RESCUENET_DROPBOX_URL, load_rescuenet
 from floodvqa.schema import VQASample, filter_shared_subset
 
 
@@ -98,6 +99,14 @@ def load_dataset_bundle(
             gdrive_file_id=preset["gdrive_file_id"],
             kaggle_slug=preset["kaggle_slug"],
             column_overrides=cfg.aifloodsense_column_overrides,
+            dataset_name=dataset_name,
+        )
+    elif adapter == "rescuenet":
+        splits = load_rescuenet(
+            cache_dir=cfg.data_root,
+            local_dir=local_dir,
+            dropbox_url=preset.get("dropbox_url", DEFAULT_RESCUENET_DROPBOX_URL),
+            prepack_size=int(preset.get("prepack_size", 448)),
             dataset_name=dataset_name,
         )
     else:

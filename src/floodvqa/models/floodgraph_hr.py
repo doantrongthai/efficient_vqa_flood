@@ -419,7 +419,7 @@ class FloodGraphHRModel(BaseVQAModel):
         self.use_ema_eval = bool(preset.get("use_ema_eval", True))
         self.use_temp_scaling = bool(preset.get("use_temp_scaling", True))
         self.weight_decay_override = float(preset.get("weight_decay", 0.03))
-        self.use_d4_nadir_aug = bool(preset.get("use_d4_nadir_aug", True)) and (getattr(cfg, "dataset_name", "") == "floodnet")
+        self.use_d4_nadir_aug = bool(preset.get("use_d4_nadir_aug", True)) and (getattr(cfg, "dataset_name", "") in {"floodnet", "rescuenet"})
         self.aug_noise_std = float(preset.get("aug_noise_std", 0.01 if self.use_d4_nadir_aug else 0.0))
         self.target_img_bs = int(preset.get("target_img_bs", 16))
         self.temperature: float = 1.0

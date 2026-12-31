@@ -1,5 +1,5 @@
-# Canonical Dataset Registry — ONLY 2 datasets!
-# Switch DATASET_NAME in Colab Cell 1 or CLI --dataset <floodnet|aifloodsense>
+# Canonical Dataset Registry (3 benchmarks: FloodNet-VQA, AIFloodSense-VQA, RescueNet-VQA)
+# Switch DATASET_NAME in Colab Cell 1 or CLI --dataset <floodnet|aifloodsense|rescuenet>
 
 datasets:
   floodnet:
@@ -30,3 +30,18 @@ datasets:
     shared_cross_dataset_supported: true
     counting_max_range: 80
     citation_key: "Simantiris2026_AIFloodSense"
+
+  rescuenet:
+    display_name: "RescueNet-VQA"
+    adapter: "rescuenet"
+    dropbox_url: "https://www.dropbox.com/scl/fo/osx9fyprmvtkfxtfoa12z/AOuJNVRaJcpTK9qTYTqhyiI?rlkey=7x7flv440wyzq74pmz923w4j7&st=q0ef8zby&dl=1"
+    prepack_size: 448
+    official_url: "https://github.com/BinaLab/RescueNet-VQA"
+    default_use_cv: false
+    default_n_folds: 5
+    resolution_note: "Official BinaLab RescueNet-VQA Dropbox release (~23.68 GB raw 4000x3000 DJI Mavic Pro UAV imagery + `data/` JSON annotations; 9 categories, 25 canonical classes including binned counts `0, 1, 2, 3, 4, 5-10, 10+` evaluated as exact 25-way classification). Loader stream-resizes images in RAM to 448px max-side JPEG and caches `rescuenet_448.zip` to Google Drive for fast reuse."
+    default_splits: ["train", "val", "test"]
+    has_val_split: true
+    shared_cross_dataset_supported: false
+    counting_max_range: 10
+    citation_key: "Sarkar2023_RescueNetVQA"

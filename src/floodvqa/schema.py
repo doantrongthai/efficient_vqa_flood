@@ -25,6 +25,9 @@ class CanonicalCategory(str, Enum):
     RISK_ASSESSMENT = "risk_assessment"
     ENVIRONMENT_TYPE = "environment_type"
     SKY_PRESENCE = "sky_presence"
+    LEVEL_OF_DAMAGE = "level_of_damage"
+    POSITIONAL = "positional"
+    CHANGE_DETECTION = "change_detection"
     OTHER = "other"
 
 
@@ -215,6 +218,12 @@ def map_canonical_category(raw_type: str, question: str, raw_answer: str = "") -
         return CanonicalCategory.ENVIRONMENT_TYPE.value
     if "sky" in rt or ("visible sky" in q or "contain sky" in q or "contains sky" in q):
         return CanonicalCategory.SKY_PRESENCE.value
+    if "level_of_damage" in rt or "damage_level" in rt:
+        return CanonicalCategory.LEVEL_OF_DAMAGE.value
+    if "positional" in rt or rt == "pos":
+        return CanonicalCategory.POSITIONAL.value
+    if "change_detection" in rt or rt == "cd":
+        return CanonicalCategory.CHANGE_DETECTION.value
     if "yes_no" in rt or rt == "yesno":
         return CanonicalCategory.YES_NO.value
 

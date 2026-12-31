@@ -1,4 +1,4 @@
-"""Dataset loaders and registry for FloodNet-VQA and AIFloodSense-VQA."""
+"""Dataset loaders and registry for FloodNet-VQA, AIFloodSense-VQA, and RescueNet-VQA."""
 
 from floodvqa.data.registry import (
     DatasetBundle,
