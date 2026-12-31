@@ -339,6 +339,14 @@ def _index_zip_images(z: zipfile.ZipFile) -> Tuple[Dict[str, str], Dict[str, str
         num_m = re.match(r"^(\d+)(?:[_\-].*)?$", stem_l)
         if num_m:
             by_stem.setdefault(num_m.group(1), m)
+        # Official RescueNet-VQA filenames use a prefix: `Images/michael_10779.JPG` while JSON Image_ID is `10779`
+        tail_m = re.search(r"(?:^|[_\-])(\d+)$", stem_l)
+        if tail_m:
+            by_stem.setdefault(tail_m.group(1), m)
+        # Fallback if both prefix and suffix exist (e.g. `michael_10779_orig.JPG`)
+        nums = re.findall(r"\d+", stem_l)
+        if len(nums) == 1:
+            by_stem.setdefault(nums[0], m)
     return by_name, by_stem
 
 

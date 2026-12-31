@@ -1824,8 +1824,10 @@ def test_rescuenet_zip_loader_and_binned_counts(tmp_path: Path):
     img_zip_buf = io.BytesIO()
     with zipfile.ZipFile(img_zip_buf, "w", compression=zipfile.ZIP_STORED) as iz:
         for iid, col in ((1001, (10, 20, 30)), (1002, (40, 50, 60)), (1003, (70, 80, 90)), (1004, (100, 110, 120)), (1005, (130, 140, 150)), (2001, (160, 170, 180)), (3001, (190, 200, 210)), (3002, (220, 230, 240))):
-            suffix = "_orig" if iid == 1001 else ""
-            iz.writestr(f"Images/{iid}{suffix}.jpg", _jpg_bytes(col))
+            if iid == 1001:
+                iz.writestr(f"Images/michael_{iid}_orig.JPG", _jpg_bytes(col))
+            else:
+                iz.writestr(f"Images/michael_{iid}.JPG", _jpg_bytes(col))
         iz.writestr("Images/1001_mask.png", _jpg_bytes((0, 0, 0)))
 
     with zipfile.ZipFile(raw_zip, "w", compression=zipfile.ZIP_STORED) as zf:
