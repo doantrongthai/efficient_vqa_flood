@@ -14,9 +14,9 @@ from floodvqa.runner import run_experiment
 
 def main():
     ap = argparse.ArgumentParser(description="Run Efficient Flood VQA Benchmark")
-    ap.add_argument("--dataset", default="floodnet", help="Dataset name: floodnet | aifloodsense")
+    ap.add_argument("--dataset", default="floodnet", help="Dataset name: floodnet | aifloodsense | rescuenet")
     ap.add_argument("--eval-dataset", default=None, help="Optional target dataset for cross-dataset eval")
-    ap.add_argument("--model", default="convnext_tiny_distilbert_mul", help="Model preset key (see configs/models.yaml)")
+    ap.add_argument("--model", default="floodgraph_hr_femto_320", help="Model preset key (see configs/models.yaml)")
     ap.add_argument("--mode", default="train_and_eval", choices=["zero_shot", "train_and_eval", "eval_only"])
     ap.add_argument("--exp-name", default=None)
     ap.add_argument("--shared-only", action="store_true")

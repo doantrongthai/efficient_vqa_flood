@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional
 
 import numpy as np
 
-from floodvqa.config import ExperimentConfig, get_model_presets, resolve_config_recipe
+from floodvqa.config import ExperimentConfig, resolve_config_recipe
 from floodvqa.data import build_integrity_report, load_dataset_bundle, make_kfold_bundles
 from floodvqa.eval import (
     aggregate_seed_summaries,
@@ -54,39 +54,6 @@ def _save_repro_snapshot(cfg: ExperimentConfig, out_dir: Path) -> None:
             pass
 
 
-def _discover_teacher_train_outputs(
-    cfg: ExperimentConfig,
-    fold_idx: Optional[int] = None,
-) -> Optional[str]:
-    """Auto-locate matching TRAIN-split soft targets for presets specifying `teacher_model`.
-
-    Strictly checks `teacher_train_outputs.jsonl` (never test `predictions.jsonl`).
-    """
-    if cfg.run_mode != "train_and_eval":
-        return None
-    preset = get_model_presets().get(cfg.model_name, {})
-    if cfg.model_overrides.get("teacher_preds_path") or preset.get("teacher_preds_path"):
-        return None
-    teacher_model = cfg.model_overrides.get("teacher_model") or preset.get("teacher_model")
-    if not teacher_model:
-        return None
-
-    ds_tag = cfg.dataset_name
-    if cfg.shared_subset_only:
-        ds_tag = f"{ds_tag}_shared"
-    if cfg.use_cv:
-        ds_tag = f"{ds_tag}_{cfg.n_folds}fold"
-
-    out_root = Path(cfg.output_root)
-    rel = (Path(f"fold_{fold_idx}") / "teacher_train_outputs.jsonl") if fold_idx is not None else Path("teacher_train_outputs.jsonl")
-
-    exact = out_root / f"{ds_tag}__{teacher_model}__train_and_eval__s{cfg.seed}" / rel
-    if exact.exists():
-        return str(exact)
-    matches = sorted(out_root.glob(f"{ds_tag}__{teacher_model}__train_and_eval__s*/{rel.as_posix()}"))
-    return str(matches[0]) if matches else None
-
-
 def _run_single_split(
     cfg: ExperimentConfig,
     train_samples,
@@ -104,15 +71,6 @@ def _run_single_split(
     if run_cfg.resume_training and not run_cfg.resume_dir:
         run_cfg.resume_dir = str(out_dir / "_resume")
 
-    # Auto-discover matching zero-leakage teacher train soft targets (if teacher was run earlier)
-    auto_teacher = _discover_teacher_train_outputs(run_cfg, fold_idx=fold_idx)
-    if auto_teacher:
-        run_cfg.model_overrides["teacher_preds_path"] = auto_teacher
-        print(f"[KD Auto-Discover] Using zero-leakage train teacher targets: {auto_teacher}", flush=True)
-    elif run_cfg.run_mode == "train_and_eval" and get_model_presets().get(run_cfg.model_name, {}).get("teacher_model") and not run_cfg.model_overrides.get("teacher_preds_path"):
-        t_name = get_model_presets()[run_cfg.model_name]["teacher_model"]
-        print(f"[KD Auto-Discover] No teacher_train_outputs.jsonl found for `{t_name}`; using EMA self-KD fallback.", flush=True)
-
     _save_repro_snapshot(run_cfg, out_dir)
     model = build_model(run_cfg, device=device)
 
@@ -127,15 +85,6 @@ def _run_single_split(
             ckpt_dir = out_dir / "checkpoint"
             model.save_checkpoint(str(ckpt_dir))
             train_info["checkpoint_dir"] = str(ckpt_dir)
-        if hasattr(model, "export_train_soft_targets"):
-            forbidden_imgs = {s.image_id for s in (val_samples + test_samples)}
-            t_out = model.export_train_soft_targets(
-                train_samples,
-                out_dir / "teacher_train_outputs.jsonl",
-                forbidden_image_ids=forbidden_imgs,
-            )
-            if t_out is not None:
-                train_info["teacher_train_outputs"] = str(t_out)
     elif cfg.run_mode == "zero_shot" and model.preset.get("backend") == "majority":
         train_info = model.fit(train_samples, val_samples)
 

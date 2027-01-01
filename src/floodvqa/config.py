@@ -40,6 +40,7 @@ def get_recommended_recipe(model_name: str, dataset_name: str) -> Dict[str, Any]
         "eval_batch_size": int(base.get("eval_batch_size", 8)),
         "grad_accum_steps": int(base.get("grad_accum_steps", 1)),
         "lr": float(base.get("lr", 2e-4)),
+        "val_ratio_if_missing": float(base.get("val_ratio_if_missing", 0.15)),
         "source": str(base.get("source", "default fallback")),
     }
 
@@ -50,7 +51,7 @@ class ExperimentConfig:
 
     # Core switches
     dataset_name: str = "floodnet"
-    model_name: str = "convnext_tiny_distilbert_mul"
+    model_name: str = "floodgraph_hr_femto_320"
     run_mode: str = "train_and_eval"  # "zero_shot" | "train_and_eval" | "eval_only"
     exp_name: Optional[str] = None
 
@@ -62,9 +63,9 @@ class ExperimentConfig:
     seed: int = 42
     seeds: Optional[List[int]] = None  # optional multi-seed loop in runner (mean ± std!)
     deterministic: bool = False
-    use_cv: Optional[bool] = None  # None -> auto from datasets.yaml (aifloodsense=True, floodnet=False)
+    use_cv: Optional[bool] = None  # None -> auto from datasets.yaml (aifloodsense=True, floodnet/rescuenet=False)
     n_folds: int = 5
-    val_ratio_if_missing: float = 0.15  # used only for early stopping on AIFloodSense official split
+    val_ratio_if_missing: Optional[float] = None  # None -> auto from recipe (0.0 for fixed-ep official AIFloodSense VLM repros, 0.15 default)
     max_train_samples: Optional[int] = None
     max_eval_samples: Optional[int] = None
 
@@ -81,11 +82,11 @@ class ExperimentConfig:
     use_amp: bool = True
     recipe_source: Optional[str] = None
 
-    # VLM / LoRA / Quantization switches
+    # VLM / LoRA / Quantization switches (None -> use preset defaults in configs/models.yaml)
     use_lora: bool = True
-    lora_r: int = 16
-    lora_alpha: int = 32
-    lora_dropout: float = 0.05
+    lora_r: Optional[int] = None
+    lora_alpha: Optional[int] = None
+    lora_dropout: Optional[float] = None
     load_in_4bit: Optional[bool] = None  # None -> use preset default
 
     # Paths
@@ -141,6 +142,8 @@ def resolve_config_recipe(cfg: ExperimentConfig) -> ExperimentConfig:
                 cfg.n_folds = int(ds_preset["default_n_folds"])
 
     rec = get_recommended_recipe(cfg.model_name, cfg.dataset_name)
+    if cfg.val_ratio_if_missing is None:
+        cfg.val_ratio_if_missing = float(rec["val_ratio_if_missing"])
     overridden = []
     for key in ("epochs", "batch_size", "eval_batch_size", "grad_accum_steps", "lr"):
         if getattr(cfg, key) is None:

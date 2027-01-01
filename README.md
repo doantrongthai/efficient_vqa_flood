@@ -1,6 +1,6 @@
 # Efficient VQA for Flood Disaster Assessment (`efficient_vqa_flood`)
 
-Modular, **A\*/Q1-ready Edge VQA benchmark framework** for **FloodNet-VQA** and **AIFloodSense-VQA** — designed to run end-to-end on **Google Colab T4 (16 GB VRAM)** and let you plug in a new proposed method in **one file**.
+Modular, **A\*/Q1-ready Edge VQA benchmark framework** for **FloodNet-VQA**, **AIFloodSense-VQA**, and **RescueNet-VQA** — designed to run end-to-end on **Google Colab T4 (16 GB VRAM)**.
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/doantrongthai/efficient_vqa_flood/blob/main/notebooks/Efficient_VQA_Flood_Colab_T4.ipynb)
 [![CI](https://github.com/doantrongthai/efficient_vqa_flood/actions/workflows/ci.yml/badge.svg)](https://github.com/doantrongthai/efficient_vqa_flood/actions/workflows/ci.yml)
@@ -11,21 +11,18 @@ Modular, **A\*/Q1-ready Edge VQA benchmark framework** for **FloodNet-VQA** and 
 ## Key Features
 
 - **One-cell switchboard** (Colab Notebook Cell 1): change `DATASET_NAME`, `MODEL_NAME`, `RUN_MODE` (`zero_shot` / `train_and_eval`), optional `EVAL_DATASET_NAME` (cross-dataset!), or `USE_CV=True` (5-fold CV for AIFloodSense) → **Run All**.
-- **2 clean datasets** (`DATASET_NAME`):
-  - `floodnet`: **FloodNet-VQA** — verified **1:1 exact match** with the official [BinaLab/FloodNet-VQA](https://github.com/BinaLab/FloodNet-VQA) Dropbox release (`data.zip`, 68.9 MB): **2,188 images** (`1,364 / 413 / 411`), **9,537 QA pairs** (`train: 5,898`, `val: 1,806`, `test: 1,833`), all **7 question types**, **224×224 RGB** (`Original_Image_Final_Reshape`). *(Pass `LOCAL_DATASET_DIR` if you prefer loading the extracted BinaLab Dropbox folder directly.)*
-  - `aifloodsense`: **AIFloodSense-VQA** — auto-downloads from [official Google Drive](https://sites.google.com/site/costaspanagiotakis/research/aifloodsense) (`gdown`) or Kaggle (`cpanag/aifloodsense`) fallback with schema auto-discovery.
+- **3 official disaster VQA datasets** (`DATASET_NAME`):
+  - `floodnet`: **FloodNet-VQA** — verified **1:1 exact match** with the official [BinaLab/FloodNet-VQA](https://github.com/BinaLab/FloodNet-VQA) Dropbox release (`data.zip`, 68.9 MB): **2,188 images** (`1,364 / 413 / 411`), **9,537 QA pairs** (`train: 5,898`, `val: 1,806`, `test: 1,833`), all **7 question types**, **224×224 RGB** (`Original_Image_Final_Reshape`).
+  - `aifloodsense`: **AIFloodSense-VQA** — auto-downloads from [official Google Drive](https://sites.google.com/site/costaspanagiotakis/research/aifloodsense) (`gdown`), preserving exact CSV question headers (**294 images**, **1,470 QA**; defaults to image-disjoint **5-fold CV** because all 43 official test images have `is_flooded = yes`).
+  - `rescuenet`: **RescueNet-VQA** — auto-streams from the official BinaLab IGARSS 2023 Dropbox archive and resizes in RAM to `448px` on Colab SSD (**4,375 images**: `2,900 / 500 / 975`; **65,328 QA**: `42,890 / 7,343 / 15,095`; **9 question types**, **25 classes** including binned counts `0..4, 5-10, 10+`).
 - **Cross-dataset alignment** on the 3 shared semantic tasks: `total_buildings`, `flooded_buildings`, `is_flooded`.
-- **Edge-ready model zoo** (`configs/models.yaml`, all standardized to **224×224** input):
-  - Tier 1 Sanity: `majority_class`
-  - **Official Vendored Published Baselines** (verbatim from official repos — see [`THIRD_PARTY_NOTICES.md`](src/floodvqa/third_party/THIRD_PARTY_NOTICES.md)):
-    - `sahilkhose/floodnet_vqa@baff897cb12a` (Apache-2.0): `kane2022_cnx_mul`, `kane2022_r50_mul`, `kane2022_cnx_cat`, `kane2022_cnx_attn`
-    - `MILVLG/openvqa@f8f9966f202d` (Apache-2.0/MIT): `mfb_coatt_official`, `mfh_coatt_official`
-    - *(Verified NO public official code released for SAM-VQA, DiViNeCaps, DeVANet, ZeShot-VQA, ThiFAN-VQA — cite published numbers separately with `*`, never re-implemented.)*
-  - **Tier 2 Ultra-Light BiLSTM (< 5M params, ONNX/MCU friendly!)**: `tiny_cnn_bilstm_scratch` (100% from scratch), `mobilenetv3_bilstm`, **`mobilenetv3_bilstm_evkd`** (Evidence + Logic Consistency + Confidence + External/EMA KD)
-  - Tier 3 Lightweight Non-LLM: `convnext_tiny_distilbert_mul`, `resnet50_roberta_mul`, `mobilenetv4_minilm_mul`, `fastvit_minilm_mul`
-  - Tier 4 Classic & Edge VLMs (T4 4-bit QLoRA/LoRA): `vilt_b32`, `blip2_opt_2_7b`, `smolvlm_500m`, `smolvlm_2b`, `qwen2_vl_2b`, `qwen2_5_vl_3b`
-  - Tier 5 Heavy Ref: `qwen2_5_vl_7b`
-  - **Plug-in Proposed Method**: `proposed_edge_vqa` (`src/floodvqa/models/proposed_template.py`) — working Evidence-Guided Dual-Path skeleton!
+- **Clean, upstream-audited model zoo** (`configs/models.yaml`, 19 presets):
+  - **Proposed Single-Stage Edge VQA (`5.77M`, NO distillation, Jetson-ready)**: **`floodgraph_hr_femto_320`** *(Unified Champion across all 3 benchmarks)*, `floodgraph_hr_femto` *(224px)*, `floodgraph_hr_v2_femto_320`, `floodgraph_hr_v2_femto`
+  - **Official Vendored Published Baselines** (verified line-by-line against official GitHub repos — see [`THIRD_PARTY_NOTICES.md`](src/floodvqa/third_party/THIRD_PARTY_NOTICES.md)):
+    - `sahilkhose/floodnet_vqa@baff897cb12a`: `kane2022_cnx_mul`, `kane2022_r50_mul`, `kane2022_cnx_cat`, `kane2022_cnx_attn`, `kane2022_vilt`
+    - `MILVLG/openvqa@f8f9966f202d`: `mfb_coatt_official`, `mfh_coatt_official`
+  - **Official & Edge VLM Baselines**: `vilt_b32` (`dandelin/vilt-b32-mlm` on AIFloodSense matching `arXiv:2512.17432` Sec 4.3), `blip2_opt_2_7b` (FP16 rank-8 LoRA `r=8, alpha=16` matching `arXiv:2512.17432` Sec 4.3), `smolvlm_500m`, `smolvlm_2b`, `qwen2_vl_2b`, `qwen2_5_vl_3b`, `qwen2_5_vl_7b`
+  - **Sanity Lower Bound**: `majority_class`
 - **A\*/Q1 Evaluation & Paper Exports** (saved automatically per run):
   - Overall Exact-Match Acc (with **image-clustered 95% bootstrap CI**)
   - Non-counting Acc, Precision/Recall/F1 (**macro & weighted**)
@@ -46,30 +43,21 @@ pip install -r requirements.txt
 # 1. Sanity baseline on FloodNet-VQA (auto-download, 334 MB)
 python scripts/run_benchmark.py --dataset floodnet --model majority_class --mode zero_shot
 
-# 2. Fast Edge non-LLM baseline (Kane & Khose style)
-python scripts/run_benchmark.py --dataset floodnet --model convnext_tiny_distilbert_mul --epochs 5 --batch-size 32
+# 2. Proposed single-stage Edge VQA (FloodGraph-HR-Femto@320, 5.77M, no KD)
+python scripts/run_benchmark.py --dataset floodnet --model floodgraph_hr_femto_320
 
-# 3. Edge VLM zero-shot / LoRA on Colab T4
-python scripts/run_benchmark.py --dataset floodnet --model qwen2_vl_2b --mode zero_shot --max-eval 500
+# 3. Official vendored baseline (Kane & Khose 2022)
+python scripts/run_benchmark.py --dataset floodnet --model kane2022_cnx_mul
 
-# 4. AIFloodSense with 5-fold CV (recommended due to 43-image test set!)
-python scripts/run_benchmark.py --dataset aifloodsense --model convnext_tiny_distilbert_mul --use-cv --n-folds 5
+# 4. AIFloodSense 5-fold CV
+python scripts/run_benchmark.py --dataset aifloodsense --model floodgraph_hr_femto_320 --use-cv --n-folds 5
 
-# 5. Cross-dataset evaluation (shared 3 tasks: total_buildings, flooded_buildings, is_flooded)
-python scripts/run_benchmark.py --dataset floodnet --eval-dataset aifloodsense --model proposed_edge_vqa
+# 5. RescueNet-VQA official split
+python scripts/run_benchmark.py --dataset rescuenet --model floodgraph_hr_femto_320
 
 # 6. Aggregate all runs -> Master LaTeX table + Pareto front plot
 python scripts/aggregate_results.py --outputs-dir ./outputs --dataset-filter floodnet
 ```
-
----
-
-## How to Add Your Proposed Method (in 1 File)
-
-1. Copy `src/floodvqa/models/proposed_template.py` → `src/floodvqa/models/my_method.py` (or edit `proposed_template.py` directly).
-2. Implement `fit()`, `predict()`, `parameter_summary()`, and optionally `profile_single()`, decorated with `@register_model("my_method")`.
-3. Import it in `src/floodvqa/models/__init__.py` and add a preset entry in `configs/models.yaml`.
-4. Set `MODEL_NAME = "my_method"` in Colab Cell 1 and hit **Run All** — every metric, CI, LaTeX table, Pareto plot, and significance test runs automatically.
 
 ---
 

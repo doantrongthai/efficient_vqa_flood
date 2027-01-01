@@ -6,19 +6,22 @@ re-implemented from scratch:
 
   1. `kane2022`     -> `sahilkhose/floodnet_vqa` (commit `baff897cb12a`, Apache-2.0)
                        `VQAModel` (cat), `VQAModelProduct` (mul), `VQAModelAdd` (add),
-                       `VQAModelAttention` (attn) over frozen timm vision + RoBERTa-large
-                       pooler features.
+                       `VQAModelAttention` (attn) over frozen FP32 timm vision + RoBERTa-large
+                       `pooler_output` features with upstream `ToTensor -> Resize -> Normalize`.
   2. `openvqa_mfb`  -> `MILVLG/openvqa` (commit `f8f9966f202d`, Apache-2.0 / MIT)
                        `Net` + `OpenVQAMFBCfgs` (`HIGH_ORDER=False` MFB, `HIGH_ORDER=True` MFH)
-                       over frozen ResNet50 7x7 spatial grid features `(N, 49, 2048)` and
-                       scratch word embeddings (no Faster-RCNN / GloVe on FloodNet).
+                       with upstream `max_token=14` punctuation tokenizer, `Adam(betas=(0.9, 0.99),
+                       eps=1e-9)`, `CrossEntropyLoss(reduction="sum")`, `WarmupOptimizer`
+                       (`WARMUP_EPOCH=3`), step LR decay (`0.5` MFB / `0.25` MFH), and no grad clip.
 
-For fair Edge VQA comparison, `parameter_summary()`, `profile_single()`, and `FlopCounterMode`
-always include the FULL end-to-end pipeline (frozen encoder(s) + trainable head/network).
+For fair Edge VQA comparison, `parameter_summary()` and `profile_single()` always include
+the FULL end-to-end pipeline (frozen encoder(s) + trainable head/network).
 """
 
 from __future__ import annotations
 
+from collections import Counter
+import re
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -29,10 +32,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, TensorDataset
 from tqdm.auto import tqdm
 
-from floodvqa.data.transforms import build_eval_transform
-from floodvqa.models.base import BaseVQAModel, Prediction, make_prediction, register_model
-from floodvqa.models.fusion_baseline import _logical_param_count
-from floodvqa.models.ultra_light import SimpleWordTokenizer
+from floodvqa.models.base import BaseVQAModel, Prediction, _logical_param_count, make_prediction, register_model
 from floodvqa.schema import VQASample
 from floodvqa.third_party.kane2022_floodnet_vqa import (
     VQAModel,
@@ -42,7 +42,7 @@ from floodvqa.third_party.kane2022_floodnet_vqa import (
 )
 from floodvqa.third_party.openvqa_mfb.net import Net as OpenVQAMFBNet
 from floodvqa.third_party.openvqa_mfb.net import OpenVQAMFBCfgs
-from floodvqa.utils import atomic_torch_save, ensure_dir, get_amp_dtype, load_json, load_resume_checkpoint, save_json
+from floodvqa.utils import atomic_torch_save, ensure_dir, load_json, load_resume_checkpoint, save_json
 
 
 def _sum_module_params(modules: List[Optional[nn.Module]]) -> Dict[str, Any]:
@@ -72,11 +72,125 @@ def _sync_device(device: str) -> None:
         torch.cuda.synchronize()
 
 
-def _amp_ctx(device: str, amp_dtype_str: str):
-    if device == "cuda" and amp_dtype_str in {"fp16", "bf16"}:
-        dtype = torch.float16 if amp_dtype_str == "fp16" else torch.bfloat16
-        return torch.amp.autocast("cuda", dtype=dtype)
-    return torch.amp.autocast("cpu", enabled=False)
+def _build_kane2022_transform(img_size: int):
+    """Exact transform from `sahilkhose/floodnet_vqa` (`Floodnet_inference.ipynb` Cell 13)."""
+    from torchvision import transforms
+
+    return transforms.Compose(
+        [
+            transforms.Lambda(lambda im: im.convert("RGB")),
+            transforms.ToTensor(),
+            transforms.Resize(
+                [img_size, img_size],
+                interpolation=transforms.InterpolationMode.BILINEAR,
+                antialias=False,
+            ),
+            transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+        ]
+    )
+
+
+class OpenVQAQuestionTokenizer:
+    """Exact question tokenizer from `MILVLG/openvqa` (`openvqa/datasets/vqa/vqa_loader.py`)."""
+
+    PAD_ID = 0
+    UNK_ID = 1
+    CLS_ID = 2
+
+    def __init__(self, vocab: Optional[Dict[str, int]] = None, max_len: int = 14):
+        self.vocab: Dict[str, int] = vocab or {"PAD": 0, "UNK": 1, "CLS": 2}
+        self.max_len = int(max_len)
+
+    @staticmethod
+    def split_words(text: str) -> List[str]:
+        return (
+            re.sub(r"([.,'!?\"()*#:;])", "", str(text).lower())
+            .replace("-", " ")
+            .replace("/", " ")
+            .split()
+        )
+
+    @classmethod
+    def fit(cls, texts: List[str], min_freq: int = 1, max_len: int = 14) -> "OpenVQAQuestionTokenizer":
+        cnt: Counter = Counter()
+        for t in texts:
+            cnt.update(cls.split_words(t))
+        vocab: Dict[str, int] = {"PAD": 0, "UNK": 1, "CLS": 2}
+        for tok, freq in sorted(cnt.items()):
+            if freq >= min_freq and tok not in vocab:
+                vocab[tok] = len(vocab)
+        return cls(vocab=vocab, max_len=max_len)
+
+    def encode(self, text: str) -> Tuple[List[int], List[int]]:
+        words = self.split_words(text)
+        ids = [self.PAD_ID] * self.max_len
+        mask = [0] * self.max_len
+        unk_id = self.vocab.get("UNK", self.vocab.get("<unk>", self.UNK_ID))
+        for ix, w in enumerate(words):
+            if ix == self.max_len:
+                break
+            ids[ix] = self.vocab.get(w, unk_id)
+            mask[ix] = 1
+        return ids, mask
+
+    def batch_encode(self, texts: List[str]) -> Tuple[torch.Tensor, torch.Tensor]:
+        all_ids, all_masks = [], []
+        for t in texts:
+            i, m = self.encode(t)
+            all_ids.append(i)
+            all_masks.append(m)
+        return torch.tensor(all_ids, dtype=torch.long), torch.tensor(all_masks, dtype=torch.long)
+
+    def __len__(self) -> int:
+        return len(self.vocab)
+
+
+class OpenVQAWarmupOptimizer:
+    """Exact quarter-step warmup + step decay wrapper from `MILVLG/openvqa/openvqa/utils/optim.py`."""
+
+    def __init__(
+        self,
+        lr_base: float,
+        optimizer: torch.optim.Optimizer,
+        data_size: int,
+        batch_size: int,
+        warmup_epoch: int = 3,
+    ):
+        self.optimizer = optimizer
+        self._step = 0
+        self.lr_base = float(lr_base)
+        self._rate = 0.0
+        self.data_size = max(1, int(data_size))
+        self.batch_size = max(1, int(batch_size))
+        self.warmup_epoch = max(0, int(warmup_epoch))
+
+    def rate(self, step: Optional[int] = None) -> float:
+        s = self._step if step is None else int(step)
+        if self.warmup_epoch <= 0:
+            return self.lr_base
+        denom = float(self.warmup_epoch + 1)
+        span = (self.data_size / float(self.batch_size)) * denom
+        if s <= int(span * 0.25):
+            return self.lr_base * (1.0 / denom)
+        if s <= int(span * 0.50):
+            return self.lr_base * (2.0 / denom)
+        if s <= int(span * 0.75):
+            return self.lr_base * (3.0 / denom)
+        return self.lr_base
+
+    def step(self) -> None:
+        self._step += 1
+        r = self.rate()
+        for pg in self.optimizer.param_groups:
+            pg["lr"] = r
+        self._rate = r
+        self.optimizer.step()
+
+    def zero_grad(self, set_to_none: bool = True) -> None:
+        self.optimizer.zero_grad(set_to_none=set_to_none)
+
+    def adjust_lr(self, decay_r: float) -> None:
+        self.lr_base *= float(decay_r)
 
 
 _KANE_VARIANTS = {
@@ -91,10 +205,11 @@ _KANE_VARIANTS = {
 class Kane2022OfficialModel(BaseVQAModel):
     """Official Kane & Khose (2022) FloodNet-VQA baselines (`sahilkhose/floodnet_vqa`).
 
-    Extracts frozen `timm` vision features (`convnext_large.fb_in22k_ft_in1k` 1536-d or
-    `resnet50` 2048-d) and frozen `roberta-large` `pooler_output` (1024-d) once — matching
-    upstream `Floodnet_inference.ipynb` / `Floodnet_simple_combination.ipynb` — then trains
-    the vendored head with `CrossEntropyLoss` and `Adam`.
+    Extracts frozen FP32 `timm` vision features (`convnext_large.fb_in22k_ft_in1k` 1536-d or
+    `resnet50` 2048-d) and frozen FP32 `roberta-large` `pooler_output` (`outputs[1]`, 1024-d)
+    once — matching upstream `Floodnet_inference.ipynb` Cells 8 & 13 and
+    `Floodnet_simple_combination.ipynb` — then trains the vendored head with
+    `CrossEntropyLoss()` and `Adam(lr=3e-4)`.
 
     Note on `variant="attn"` (`VQAModelAttention`, Cell 25):
       Upstream passes 2D `(B, embed_dim)` into `nn.MultiheadAttention(batch_first=False)`,
@@ -109,7 +224,6 @@ class Kane2022OfficialModel(BaseVQAModel):
         self.variant = str(preset.get("variant", "mul"))
         if self.variant not in _KANE_VARIANTS:
             raise ValueError(f"Unknown kane2022 variant='{self.variant}'. Choose from {sorted(_KANE_VARIANTS)}.")
-        self.amp_dtype_str = get_amp_dtype(device) if cfg.use_amp else "fp32"
 
         self.vision_encoder: Optional[nn.Module] = None
         self.text_encoder: Optional[nn.Module] = None
@@ -127,12 +241,12 @@ class Kane2022OfficialModel(BaseVQAModel):
 
     def _load_encoders(self) -> None:
         if self.eval_tf is None:
-            self.eval_tf = build_eval_transform(self.img_size)
+            self.eval_tf = _build_kane2022_transform(self.img_size)
         if self.vision_encoder is None:
             import timm
 
             v_name = self.preset.get("vision_backbone", "convnext_large.fb_in22k_ft_in1k")
-            print(f"[{self.model_name}] Loading frozen vision encoder: {v_name}", flush=True)
+            print(f"[{self.model_name}] Loading frozen FP32 vision encoder: {v_name}", flush=True)
             v = timm.create_model(v_name, pretrained=True, num_classes=0).to(self.device).eval()
             for p in v.parameters():
                 p.requires_grad = False
@@ -142,7 +256,7 @@ class Kane2022OfficialModel(BaseVQAModel):
             from transformers import AutoModel, AutoTokenizer
 
             t_name = self.preset.get("text_backbone", "roberta-large")
-            print(f"[{self.model_name}] Loading frozen text encoder: {t_name}", flush=True)
+            print(f"[{self.model_name}] Loading frozen FP32 text encoder: {t_name}", flush=True)
             self.tokenizer = AutoTokenizer.from_pretrained(t_name)
             t = AutoModel.from_pretrained(t_name).to(self.device).eval()
             for p in t.parameters():
@@ -151,7 +265,6 @@ class Kane2022OfficialModel(BaseVQAModel):
             self.txt_dim = int(t.config.hidden_size)
 
     def _build_vocab(self, samples: List[VQASample]) -> None:
-        # Upstream Kane & Khose (2022) uses a single classification head over all train answers.
         vocab = sorted({s.answer for s in samples})
         if not vocab:
             vocab = ["yes", "no"]
@@ -175,9 +288,8 @@ class Kane2022OfficialModel(BaseVQAModel):
     @torch.no_grad()
     def _encode_image_batch(self, pixel_values: torch.Tensor) -> torch.Tensor:
         assert self.vision_encoder is not None
-        with _amp_ctx(self.device, self.amp_dtype_str):
-            feat = self.vision_encoder(pixel_values)
-        return feat.float()
+        # Upstream extracts frozen vision features in pure FP32 (no autocast truncation)
+        return self.vision_encoder(pixel_values.float()).float()
 
     @torch.no_grad()
     def _encode_text_batch(self, questions: List[str]) -> torch.Tensor:
@@ -190,20 +302,18 @@ class Kane2022OfficialModel(BaseVQAModel):
             return_tensors="pt",
         )
         enc = {k: v.to(self.device, non_blocking=True) for k, v in enc.items()}
-        with _amp_ctx(self.device, self.amp_dtype_str):
-            out = self.text_encoder(**enc)
-            if getattr(out, "pooler_output", None) is not None:
-                feat = out.pooler_output
-            else:
-                feat = out.last_hidden_state[:, 0]
+        out = self.text_encoder(**enc)
+        if getattr(out, "pooler_output", None) is not None:
+            feat = out.pooler_output
+        else:
+            feat = out.last_hidden_state[:, 0]
         return feat.float()
 
     def _extract_features(self, samples: List[VQASample], desc_prefix: str = "Extract") -> Tuple[torch.Tensor, torch.Tensor]:
-        """Extract & cache frozen image and text features matching upstream pipeline."""
+        """Extract & cache frozen FP32 image and text features matching upstream pipeline."""
         self._load_encoders()
         assert self.eval_tf is not None
 
-        # 1. Unique images
         missing_imgs: Dict[str, VQASample] = {}
         for s in samples:
             key = s.image_path or s.image_id
@@ -222,7 +332,6 @@ class Kane2022OfficialModel(BaseVQAModel):
                 for k, f in zip(batch_keys, feats):
                     self._img_feat_cache[k] = f
 
-        # 2. Unique questions
         missing_qs: List[str] = []
         seen_q = set(self._txt_feat_cache.keys())
         for s in samples:
@@ -277,7 +386,6 @@ class Kane2022OfficialModel(BaseVQAModel):
             generator=gen,
         )
 
-        # Upstream uses Adam(lr=3e-4) & CrossEntropyLoss
         lr = float(self.cfg.lr)
         optimizer = torch.optim.Adam(self.head.parameters(), lr=lr)
         criterion = nn.CrossEntropyLoss()
@@ -414,10 +522,12 @@ class Kane2022OfficialModel(BaseVQAModel):
         t1 = time.perf_counter()
 
         img_f = self._encode_image_batch(pv)
-        with _amp_ctx(self.device, self.amp_dtype_str):
-            txt_out = self.text_encoder(**enc)
-            txt_f = txt_out.pooler_output if getattr(txt_out, "pooler_output", None) is not None else txt_out.last_hidden_state[:, 0]
-        txt_f = txt_f.float()
+        txt_out = self.text_encoder(**enc)
+        txt_f = (
+            txt_out.pooler_output
+            if getattr(txt_out, "pooler_output", None) is not None
+            else txt_out.last_hidden_state[:, 0]
+        ).float()
         _sync_device(self.device)
         t2 = time.perf_counter()
 
@@ -472,26 +582,33 @@ class Kane2022OfficialModel(BaseVQAModel):
 
 @register_model("openvqa_mfb")
 class OpenVQAMFBOfficialModel(BaseVQAModel):
-    """Official OpenVQA MFB / MFH + CoAtt model (`MILVLG/openvqa`).
+    """Official OpenVQA MFB / MFH + CoAtt model (`MILVLG/openvqa`, commit `f8f9966f202d`).
 
-    Differences from original VQA-v2 setup (documented explicitly in THIRD_PARTY_NOTICES.md):
-      - FloodNet-VQA has no Faster-RCNN bbox labels, so we feed frozen `resnet50` 7x7 spatial
-        grid features reshaped `(N, 49, 2048)` as `FRCN_FEAT_SIZE=(49, 2048)`.
-      - `USE_GLOVE=False`: word embeddings are learned from scratch on the train split vocab.
-      - The vendored `Net` (`Embedding -> Dropout -> LSTM -> QAtt -> IAtt -> MFB/MFH -> Linear`)
-        runs verbatim in FP32 to avoid FP16 `sqrt(0)` NaN gradients in signed-sqrt pooling.
+    Matches upstream `configs/vqa/mfb.yml` / `mfh.yml`, `openvqa/utils/optim.py`, and
+    `openvqa/datasets/vqa/vqa_loader.py`:
+      - Question tokenization: punctuation strip + `-/ -> space`, `max_token=14`, `PAD=0, UNK=1, CLS=2`.
+      - Optimizer & Loss: `Adam(betas=(0.9, 0.99), eps=1e-9)`, `CrossEntropyLoss(reduction="sum")`,
+        `OpenVQAWarmupOptimizer` (`WARMUP_EPOCH=3`), step LR decay (`0.5` MFB at `[6, 12]` / `0.25` MFH
+        at `[10, 12]` scaled proportionally when `epochs != 13`), and `GRAD_NORM_CLIP=-1` (no clipping).
+      - Documented FloodNet/AIFloodSense/RescueNet adaptation (no Faster-RCNN bbox features):
+        frozen FP32 `resnet50` `7x7` spatial grid reshaped `(N, 49, 2048)` as `FRCN_FEAT_SIZE=(49, 2048)`,
+        `USE_GLOVE=False`.
     """
 
     def __init__(self, model_name: str, preset: Dict[str, Any], cfg, device: str):
         super().__init__(model_name, preset, cfg, device)
         self.img_size = int(preset.get("img_size", 224))
         self.high_order = bool(preset.get("high_order", False))
-        self.max_len = int(preset.get("max_len", 20))
-        self.amp_dtype_str = get_amp_dtype(device) if cfg.use_amp else "fp32"
+        self.max_len = int(preset.get("max_len", 14))
+        self.warmup_epoch = int(preset.get("warmup_epoch", 3))
+        self.lr_decay_r = float(preset.get("lr_decay_r", 0.25 if self.high_order else 0.5))
+        self.raw_lr_decay_list: List[int] = list(preset.get("lr_decay_list", [10, 12] if self.high_order else [6, 12]))
+        self.loss_reduction = str(preset.get("loss_reduction", "sum"))
+        self.grad_norm_clip = float(preset.get("grad_norm_clip", -1.0))
 
         self.vision_encoder: Optional[nn.Module] = None
         self.eval_tf = None
-        self.tokenizer: Optional[SimpleWordTokenizer] = None
+        self.tokenizer: Optional[OpenVQAQuestionTokenizer] = None
         self.net: Optional[OpenVQAMFBNet] = None
         self.feat_shape: Optional[Tuple[int, int]] = None  # (num_regions, feat_dim)
         self.ans2idx: Dict[str, int] = {}
@@ -500,12 +617,14 @@ class OpenVQAMFBOfficialModel(BaseVQAModel):
 
     def _load_vision_encoder(self) -> None:
         if self.eval_tf is None:
+            from floodvqa.data.transforms import build_eval_transform
+
             self.eval_tf = build_eval_transform(self.img_size)
         if self.vision_encoder is None:
             import timm
 
             v_name = self.preset.get("vision_backbone", "resnet50")
-            print(f"[{self.model_name}] Loading frozen spatial vision encoder: {v_name}", flush=True)
+            print(f"[{self.model_name}] Loading frozen FP32 spatial vision encoder: {v_name}", flush=True)
             v = timm.create_model(
                 v_name,
                 pretrained=True,
@@ -515,14 +634,13 @@ class OpenVQAMFBOfficialModel(BaseVQAModel):
             for p in v.parameters():
                 p.requires_grad = False
             self.vision_encoder = v
-            # Probe spatial shape once at target img_size
             with torch.no_grad():
                 dummy = torch.zeros(1, 3, self.img_size, self.img_size, device=self.device)
-                fmap = v(dummy)[-1]  # (1, C, H, W)
+                fmap = v(dummy)[-1]
             self.feat_shape = (int(fmap.shape[2] * fmap.shape[3]), int(fmap.shape[1]))
 
     def _build_vocab(self, samples: List[VQASample]) -> None:
-        self.tokenizer = SimpleWordTokenizer.fit([s.question for s in samples], max_len=self.max_len)
+        self.tokenizer = OpenVQAQuestionTokenizer.fit([s.question for s in samples], max_len=self.max_len)
         vocab = sorted({s.answer for s in samples})
         if not vocab:
             vocab = ["yes", "no"]
@@ -556,10 +674,7 @@ class OpenVQAMFBOfficialModel(BaseVQAModel):
     @torch.no_grad()
     def _encode_spatial_batch(self, pixel_values: torch.Tensor) -> torch.Tensor:
         assert self.vision_encoder is not None
-        with _amp_ctx(self.device, self.amp_dtype_str):
-            fmap = self.vision_encoder(pixel_values)[-1]  # (B, C, H, W)
-        # Flatten spatial grid to (B, H*W, C) matching OpenVQA FRCN_FEAT_SIZE contract
-        b, c, h, w = fmap.shape
+        fmap = self.vision_encoder(pixel_values.float())[-1]  # (B, C, H, W)
         return fmap.flatten(2).transpose(1, 2).contiguous().float()
 
     def _extract_image_features(self, samples: List[VQASample], desc_prefix: str = "Extract") -> torch.Tensor:
@@ -586,6 +701,18 @@ class OpenVQAMFBOfficialModel(BaseVQAModel):
 
         return torch.stack([self._img_feat_cache[s.image_path or s.image_id] for s in samples])
 
+    def _scaled_decay_epochs_0idx(self, total_epochs: int) -> List[int]:
+        """Return 0-indexed decay milestones matching OpenVQA `[6, 12]` / `[10, 12]` at 13 epochs."""
+        if total_epochs <= 1 or not self.raw_lr_decay_list:
+            return []
+        if total_epochs == 13:
+            return sorted({int(d) for d in self.raw_lr_decay_list if 0 < int(d) < total_epochs})
+        scaled = {
+            max(1, int(round(float(d) * float(total_epochs) / 13.0)))
+            for d in self.raw_lr_decay_list
+        }
+        return sorted(d for d in scaled if d < total_epochs)
+
     def fit(self, train_samples: List[VQASample], val_samples: List[VQASample]) -> Dict[str, Any]:
         self._load_vision_encoder()
         resume_ckpt = load_resume_checkpoint(self.cfg.resume_dir) if self.cfg.resume_training else None
@@ -593,7 +720,7 @@ class OpenVQAMFBOfficialModel(BaseVQAModel):
             ex = resume_ckpt["extra"]
             self.ans2idx = {str(k): int(v) for k, v in ex["ans2idx"].items()}
             self.idx2ans = {v: k for k, v in self.ans2idx.items()}
-            self.tokenizer = SimpleWordTokenizer(vocab=ex["vocab"], max_len=int(ex["max_len"]))
+            self.tokenizer = OpenVQAQuestionTokenizer(vocab=ex["vocab"], max_len=int(ex["max_len"]))
             if ex.get("feat_shape"):
                 self.feat_shape = (int(ex["feat_shape"][0]), int(ex["feat_shape"][1]))
         else:
@@ -603,11 +730,14 @@ class OpenVQAMFBOfficialModel(BaseVQAModel):
         assert self.net is not None and self.tokenizer is not None
 
         mode = "MFH" if self.high_order else "MFB"
+        decay_0idx = self._scaled_decay_epochs_0idx(self.cfg.epochs)
         pinfo = self.parameter_summary()
         print(
             f"[{self.model_name}] Official MILVLG/openvqa {mode}+CoAtt | feat_shape={self.feat_shape} | "
             f"End-to-end params: {pinfo['params_total_m']}M total, {pinfo['params_trainable_m']}M trainable "
-            f"({pinfo['est_size_mb']} MB fp32) | vocab={len(self.tokenizer)} | classes={len(self.ans2idx)}",
+            f"({pinfo['est_size_mb']} MB fp32) | vocab={len(self.tokenizer)} (max_token={self.max_len}) | "
+            f"classes={len(self.ans2idx)} | lr={self.cfg.lr}, warmup_ep={self.warmup_epoch}, "
+            f"decay_r={self.lr_decay_r}@{[d + 1 for d in decay_0idx]}, reduction={self.loss_reduction}",
             flush=True,
         )
 
@@ -630,8 +760,16 @@ class OpenVQAMFBOfficialModel(BaseVQAModel):
         )
 
         lr = float(self.cfg.lr)
-        optimizer = torch.optim.Adam(self.net.parameters(), lr=lr)
-        criterion = nn.CrossEntropyLoss()
+        # Upstream OpenVQA mfb.yml / mfh.yml: Adam(betas=(0.9, 0.99), eps=1e-9) + WarmupOptimizer
+        raw_optim = torch.optim.Adam(self.net.parameters(), lr=0.0, betas=(0.9, 0.99), eps=1e-9)
+        optim = OpenVQAWarmupOptimizer(
+            lr_base=lr,
+            optimizer=raw_optim,
+            data_size=len(train_samples),
+            batch_size=self.cfg.batch_size,
+            warmup_epoch=self.warmup_epoch,
+        )
+        criterion = nn.CrossEntropyLoss(reduction=self.loss_reduction)
 
         best_score = -1.0
         best_state = None
@@ -641,7 +779,10 @@ class OpenVQAMFBOfficialModel(BaseVQAModel):
 
         if resume_ckpt is not None:
             self.net.load_state_dict({k: v.to(self.device) for k, v in resume_ckpt["model_state"].items()})
-            optimizer.load_state_dict(resume_ckpt["optimizer_state"])
+            raw_optim.load_state_dict(resume_ckpt["optimizer_state"])
+            ex = resume_ckpt.get("extra", {})
+            optim._step = int(ex.get("warmup_step", 0))
+            optim.lr_base = float(ex.get("lr_base", lr))
             best_score = float(resume_ckpt.get("best_score", -1.0))
             best_state = resume_ckpt.get("best_state")
             history = list(resume_ckpt.get("history", []))
@@ -651,27 +792,33 @@ class OpenVQAMFBOfficialModel(BaseVQAModel):
 
         for ep in range(start_epoch, self.cfg.epochs + 1):
             t0 = time.perf_counter()
+            if (ep - 1) in decay_0idx:
+                optim.adjust_lr(self.lr_decay_r)
             self.net.train()
-            running_loss = 0.0
-            n_batches = 0
+            running_loss_per_sample = 0.0
+            n_seen = 0
             pbar = tqdm(tr_loader, desc=f"[{self.model_name}] Ep {ep}/{self.cfg.epochs}", leave=False)
             for bi, bq, by in pbar:
                 bi = bi.to(self.device)
                 bq = bq.to(self.device)
                 by = by.to(self.device)
-                optimizer.zero_grad(set_to_none=True)
+                optim.zero_grad(set_to_none=True)
                 logits = self.net(bi, bq)
                 loss = criterion(logits, by)
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(self.net.parameters(), self.cfg.max_grad_norm)
-                optimizer.step()
-                running_loss += float(loss.detach().cpu())
-                n_batches += 1
-                pbar.set_postfix(loss=f"{running_loss / n_batches:.4f}")
+                if self.grad_norm_clip > 0:
+                    torch.nn.utils.clip_grad_norm_(self.net.parameters(), self.grad_norm_clip)
+                optim.step()
+                bsz = int(by.shape[0])
+                loss_val = float(loss.detach().cpu())
+                running_loss_per_sample += loss_val if self.loss_reduction == "sum" else (loss_val * bsz)
+                n_seen += bsz
+                pbar.set_postfix(loss=f"{running_loss_per_sample / max(1, n_seen):.4f}", lr=f"{optim._rate:.2e}")
 
             ep_info: Dict[str, Any] = {
                 "epoch": ep,
-                "train_loss": round(running_loss / max(1, n_batches), 5),
+                "train_loss": round(running_loss_per_sample / max(1, n_seen), 5),
+                "lr": round(float(optim._rate), 7),
                 "epoch_sec": round(time.perf_counter() - t0, 2),
             }
             if val_samples and val_img is not None and val_q is not None:
@@ -687,7 +834,7 @@ class OpenVQAMFBOfficialModel(BaseVQAModel):
                     {
                         "epoch": ep,
                         "model_state": {k: v.detach().cpu() for k, v in self.net.state_dict().items()},
-                        "optimizer_state": optimizer.state_dict(),
+                        "optimizer_state": raw_optim.state_dict(),
                         "best_score": best_score,
                         "best_state": best_state,
                         "history": history,
@@ -696,6 +843,8 @@ class OpenVQAMFBOfficialModel(BaseVQAModel):
                             "vocab": self.tokenizer.vocab,
                             "max_len": self.tokenizer.max_len,
                             "feat_shape": list(self.feat_shape) if self.feat_shape else None,
+                            "warmup_step": optim._step,
+                            "lr_base": optim.lr_base,
                         },
                     },
                     Path(self.cfg.resume_dir) / "epoch_state.pt",
@@ -711,6 +860,10 @@ class OpenVQAMFBOfficialModel(BaseVQAModel):
             "resumed_from_epoch": resumed_from,
             "best_val_acc": best_score,
             "lr_used": lr,
+            "warmup_epoch": self.warmup_epoch,
+            "lr_decay_r": self.lr_decay_r,
+            "lr_decay_epochs_1idx": [d + 1 for d in decay_0idx],
+            "loss_reduction": self.loss_reduction,
             "mode": mode,
             "vocab_size": len(self.tokenizer),
             "num_classes": len(self.ans2idx),
@@ -818,8 +971,8 @@ class OpenVQAMFBOfficialModel(BaseVQAModel):
         meta = load_json(p / "meta.json")
         self.ans2idx = {str(k): int(v) for k, v in meta["ans2idx"].items()}
         self.idx2ans = {v: k for k, v in self.ans2idx.items()}
-        self.tokenizer = SimpleWordTokenizer(vocab=meta["vocab"], max_len=int(meta.get("max_len", 20)))
         self.high_order = bool(meta.get("high_order", self.high_order))
+        self.tokenizer = OpenVQAQuestionTokenizer(vocab=meta["vocab"], max_len=int(meta["max_len"]))
         self._load_vision_encoder()
         if meta.get("feat_shape"):
             self.feat_shape = (int(meta["feat_shape"][0]), int(meta["feat_shape"][1]))

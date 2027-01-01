@@ -21,6 +21,7 @@ Laser-targets the EXACT measured remaining gap vs 95M `convnext_tiny_distilbert_
 
 from __future__ import annotations
 
+from collections import Counter, defaultdict
 import copy
 import math
 import time
@@ -31,25 +32,496 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Dataset
 from tqdm.auto import tqdm
 
-from floodvqa.data.transforms import build_eval_transform, build_image_tensor_cache, build_train_transform, gpu_batch_transform
-from floodvqa.models.base import BaseVQAModel, Prediction, make_prediction, register_model
-from floodvqa.models.edge_single_stage import (
-    KendallUncertaintyLoss,
-    _MultiQImageDataset,
-    _SingleQADataset,
-    _build_bldg_flooded_map,
-    _collate_multi_q,
-    _dfl_loss,
+from floodvqa.data.transforms import (
+    build_eval_transform,
+    build_image_tensor_cache,
+    build_train_transform,
+    gpu_batch_transform,
+    pil_to_uint8_tensor,
 )
-from floodvqa.models.floodgraph_eq import OrdinalDensityBridge, _compute_physics_descriptor
-from floodvqa.models.floodgraph_nano import EvidenceGraphLayer
-from floodvqa.models.fusion_baseline import _count_torch_params
-from floodvqa.models.ultra_light import BiLSTMTextEncoder, SimpleWordTokenizer, _DWSepBlock, _build_image_flood_map, _count_slot
-from floodvqa.schema import VQASample
+from floodvqa.models.base import BaseVQAModel, Prediction, _count_torch_params, make_prediction, register_model
+from floodvqa.schema import VQASample, normalize_text
 from floodvqa.utils import atomic_torch_save, ensure_dir, get_amp_dtype, load_json, load_resume_checkpoint, save_json
+
+
+class SimpleWordTokenizer:
+    """Lightweight word tokenizer built strictly from training questions (zero leakage)."""
+
+    PAD_ID = 0
+    UNK_ID = 1
+
+    def __init__(self, vocab: Optional[Dict[str, int]] = None, max_len: int = 20):
+        self.vocab: Dict[str, int] = vocab or {"<pad>": 0, "<unk>": 1}
+        self.max_len = max_len
+
+    @classmethod
+    def fit(cls, texts: List[str], min_freq: int = 1, max_len: int = 20) -> "SimpleWordTokenizer":
+        cnt: Counter = Counter()
+        for t in texts:
+            cnt.update(normalize_text(t).split())
+        vocab = {"<pad>": 0, "<unk>": 1}
+        for tok, freq in sorted(cnt.items()):
+            if freq >= min_freq and tok not in vocab:
+                vocab[tok] = len(vocab)
+        return cls(vocab=vocab, max_len=max_len)
+
+    def encode(self, text: str) -> Tuple[List[int], List[int]]:
+        toks = normalize_text(text).split()[: self.max_len]
+        ids = [self.vocab.get(t, self.UNK_ID) for t in toks]
+        if not ids:
+            ids = [self.UNK_ID]
+        mask = [1] * len(ids)
+        pad_n = self.max_len - len(ids)
+        if pad_n > 0:
+            ids.extend([self.PAD_ID] * pad_n)
+            mask.extend([0] * pad_n)
+        return ids, mask
+
+    def batch_encode(self, texts: List[str]) -> Tuple[torch.Tensor, torch.Tensor]:
+        all_ids, all_masks = [], []
+        for t in texts:
+            i, m = self.encode(t)
+            all_ids.append(i)
+            all_masks.append(m)
+        return torch.tensor(all_ids, dtype=torch.long), torch.tensor(all_masks, dtype=torch.long)
+
+    def __len__(self) -> int:
+        return len(self.vocab)
+
+
+class _SEBlock(nn.Module):
+    def __init__(self, ch: int, reduction: int = 4):
+        super().__init__()
+        mid = max(8, ch // reduction)
+        self.fc = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1),
+            nn.Flatten(),
+            nn.Linear(ch, mid),
+            nn.SiLU(inplace=True),
+            nn.Linear(mid, ch),
+            nn.Sigmoid(),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        w = self.fc(x).unsqueeze(-1).unsqueeze(-1)
+        return x * w
+
+
+class _DWSepBlock(nn.Module):
+    """Depthwise-separable Conv + BN + SiLU + optional SE (ONNX/MCU friendly)."""
+
+    def __init__(self, cin: int, cout: int, stride: int = 1, use_se: bool = True):
+        super().__init__()
+        self.use_res = (stride == 1 and cin == cout)
+        self.dw = nn.Conv2d(cin, cin, 3, stride=stride, padding=1, groups=cin, bias=False)
+        self.bn1 = nn.BatchNorm2d(cin)
+        self.pw = nn.Conv2d(cin, cout, 1, bias=False)
+        self.bn2 = nn.BatchNorm2d(cout)
+        self.act = nn.SiLU(inplace=True)
+        self.se = _SEBlock(cout) if use_se else nn.Identity()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.act(self.bn1(self.dw(x)))
+        h = self.se(self.bn2(self.pw(h)))
+        h = self.act(h + x) if self.use_res else self.act(h)
+        return h
+
+
+class BiLSTMTextEncoder(nn.Module):
+    """Compact BiLSTM with attention pooling (ideal for domain VQA vocab)."""
+
+    def __init__(
+        self,
+        vocab_size: int,
+        embed_dim: int = 96,
+        hidden_size: int = 128,
+        num_layers: int = 1,
+        out_dim: int = 256,
+        dropout: float = 0.2,
+    ):
+        super().__init__()
+        self.embed = nn.Embedding(vocab_size, embed_dim, padding_idx=0)
+        self.lstm = nn.LSTM(
+            input_size=embed_dim,
+            hidden_size=hidden_size,
+            num_layers=num_layers,
+            batch_first=True,
+            bidirectional=True,
+            dropout=dropout if num_layers > 1 else 0.0,
+        )
+        bi_dim = hidden_size * 2
+        self.attn = nn.Linear(bi_dim, 1)
+        self.proj = nn.Sequential(nn.Linear(bi_dim, out_dim), nn.LayerNorm(out_dim), nn.GELU())
+
+    def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
+        emb = self.embed(input_ids)
+        seq_out, _ = self.lstm(emb)
+        scores = self.attn(seq_out).squeeze(-1)
+        scores = scores.masked_fill(attention_mask == 0, -1e4)
+        weights = F.softmax(scores, dim=-1).unsqueeze(-1)
+        pooled = (seq_out * weights).sum(dim=1)
+        return self.proj(pooled)
+
+
+class KendallUncertaintyLoss(nn.Module):
+    """Homoscedastic uncertainty weighting (Kendall et al., CVPR 2018) with clamped log-variances."""
+
+    def __init__(
+        self,
+        names: Tuple[str, ...] = ("cls", "cnt", "aux"),
+        min_log_var: float = -4.0,
+        max_log_var: float = 6.0,
+    ):
+        super().__init__()
+        self.min_log_var = float(min_log_var)
+        self.max_log_var = float(max_log_var)
+        self.log_vars = nn.ParameterDict({n: nn.Parameter(torch.zeros(())) for n in names})
+
+    def combine(self, name: str, loss: torch.Tensor, is_regression: bool = False) -> torch.Tensor:
+        s = self.log_vars[name].clamp(self.min_log_var, self.max_log_var)
+        factor = 0.5 if is_regression else 1.0
+        return factor * torch.exp(-s) * loss + 0.5 * s
+
+    def current_weights(self) -> Dict[str, float]:
+        out: Dict[str, float] = {}
+        for k, p in self.log_vars.items():
+            s = float(p.detach().clamp(self.min_log_var, self.max_log_var).item())
+            fac = 0.5 if k != "cls" else 1.0
+            out[k] = round(fac * math.exp(-s), 3)
+        return out
+
+
+class EvidenceGraphLayer(nn.Module):
+    """Single hop of question-conditioned typed dense message passing over 6 semantic nodes."""
+
+    def __init__(self, node_dim: int = 96, n_nodes: int = 6, dropout: float = 0.1):
+        super().__init__()
+        self.n_nodes = n_nodes
+        self.node_dim = node_dim
+        self.q_proj = nn.Linear(node_dim, node_dim)
+        self.k_proj = nn.Linear(node_dim, node_dim)
+        self.v_proj = nn.Linear(node_dim, node_dim)
+        self.rel_bias = nn.Parameter(torch.zeros(n_nodes, n_nodes))
+        self.q_edge_mod = nn.Linear(node_dim, n_nodes * n_nodes)
+        nn.init.zeros_(self.q_edge_mod.weight)
+        nn.init.zeros_(self.q_edge_mod.bias)
+        self.gate = nn.Linear(node_dim * 2, node_dim)
+        self.norm1 = nn.LayerNorm(node_dim)
+        self.ffn = nn.Sequential(
+            nn.Linear(node_dim, node_dim * 2),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(node_dim * 2, node_dim),
+        )
+        self.norm2 = nn.LayerNorm(node_dim)
+
+    def forward(self, nodes: torch.Tensor, q_vec: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        q = self.q_proj(nodes)
+        k = self.k_proj(nodes)
+        v = self.v_proj(nodes)
+        logits = torch.bmm(q, k.transpose(1, 2)) / math.sqrt(self.node_dim)
+        edge_bias = self.rel_bias.unsqueeze(0) + self.q_edge_mod(q_vec).view(-1, self.n_nodes, self.n_nodes)
+        attn = F.softmax(logits + edge_bias, dim=-1)
+        msg = torch.bmm(attn, v)
+        g = torch.sigmoid(self.gate(torch.cat([nodes, msg], dim=-1)))
+        h = self.norm1(nodes + g * msg)
+        h = self.norm2(h + self.ffn(h))
+        return h, attn
+
+
+def _compute_physics_descriptor(ev_maps: torch.Tensor) -> torch.Tensor:
+    """Extract 15-d interpretable aerial flood/density physics features from (B, 5, H, W) evidence maps."""
+    water = ev_maps[:, 0]
+    bldg = ev_maps[:, 1]
+    sky = ev_maps[:, 2]
+    ctx = ev_maps[:, 3]
+    contact = ev_maps[:, 4]
+
+    eps = 1e-4
+    bldg_mean = bldg.mean(dim=(-2, -1))
+    water_mean = water.mean(dim=(-2, -1))
+    sky_mean = sky.mean(dim=(-2, -1))
+    ctx_mean = ctx.mean(dim=(-2, -1))
+    contact_mean = contact.mean(dim=(-2, -1))
+
+    bldg_cov = torch.sigmoid((bldg - 0.5) * 8.0).mean(dim=(-2, -1))
+    water_cov = torch.sigmoid((water - 0.5) * 8.0).mean(dim=(-2, -1))
+
+    b_flat = bldg.flatten(1)
+    b_prob = b_flat / (b_flat.sum(dim=-1, keepdim=True) + eps)
+    b_ent = -(b_prob * (b_prob + 1e-6).log()).sum(dim=-1) / math.log(float(b_flat.shape[-1]))
+
+    contact_to_bldg = contact_mean / (bldg_mean + 0.02)
+    water_bldg_overlap = (water * bldg).mean(dim=(-2, -1))
+    flood_bldg_frac = water_bldg_overlap / (bldg_mean + 0.02)
+    water_to_ctx = water_mean / (ctx_mean + 0.02)
+
+    bldg_std = b_flat.std(dim=-1)
+    bldg_max = b_flat.amax(dim=-1)
+    contact_max = contact.flatten(1).amax(dim=-1)
+
+    return torch.stack(
+        [
+            water_mean, bldg_mean, sky_mean, ctx_mean, contact_mean,
+            bldg_cov, water_cov, b_ent,
+            contact_to_bldg.clamp(0.0, 4.0),
+            water_bldg_overlap,
+            flood_bldg_frac.clamp(0.0, 2.0),
+            water_to_ctx.clamp(0.0, 4.0),
+            bldg_std, bldg_max, contact_max,
+        ],
+        dim=-1,
+    )
+
+
+class OrdinalDensityBridge(nn.Module):
+    """Differentiable monotonic ordinal bridge coupling continuous building count -> {low, moderate, high} logits."""
+
+    def __init__(self, q_dim: int, init_t1: float = 4.0, init_t2: float = 12.0):
+        super().__init__()
+        t1 = max(0.5, float(init_t1))
+        gap = max(1.0, float(init_t2) - t1)
+        self.log_t1 = nn.Parameter(torch.tensor(math.log(t1), dtype=torch.float32))
+        self.raw_gap = nn.Parameter(torch.tensor(math.log(math.expm1(gap)), dtype=torch.float32))
+        self.raw_kappa = nn.Parameter(torch.tensor(0.0, dtype=torch.float32))
+        self.bridge_scale = nn.Parameter(torch.tensor(0.5, dtype=torch.float32))
+        self.q_density_gate = nn.Sequential(nn.Linear(q_dim, 32), nn.GELU(), nn.Linear(32, 1))
+        nn.init.constant_(self.q_density_gate[-1].bias, -2.0)
+
+    def thresholds(self) -> Tuple[torch.Tensor, torch.Tensor]:
+        t1 = torch.exp(self.log_t1.clamp(-1.0, 4.5))
+        t2 = t1 + F.softplus(self.raw_gap).clamp(min=0.5, max=80.0)
+        return t1, t2
+
+    def forward(self, pred_total: torch.Tensor, q_vec: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        t1, t2 = self.thresholds()
+        kappa = F.softplus(self.raw_kappa).clamp(min=0.1, max=3.0)
+        c = pred_total.float()
+        s1 = torch.sigmoid(kappa * (c - t1))
+        s2 = torch.sigmoid(kappa * (c - t2))
+        p_low = (1.0 - s1).clamp(min=1e-5)
+        p_mod = (s1 - s2).clamp(min=1e-5)
+        p_high = s2.clamp(min=1e-5)
+        ord_probs = torch.stack([p_low, p_mod, p_high], dim=-1)
+        ord_probs = ord_probs / ord_probs.sum(dim=-1, keepdim=True)
+        gate_logit = self.q_density_gate(q_vec).squeeze(-1)
+        bias_3 = torch.sigmoid(gate_logit).float().unsqueeze(-1) * self.bridge_scale.clamp(0.0, 2.5) * torch.log(ord_probs)
+        return bias_3, gate_logit, ord_probs
+
+
+def _count_slot(sample: VQASample) -> int:
+    q = sample.question.lower()
+    if "non flooded" in q or "non-flooded" in q or "not flooded" in q:
+        return 2
+    if sample.shared_task == "flooded_buildings" or (sample.is_counting and "flooded" in q):
+        return 1
+    return 0
+
+
+def _build_image_flood_map(samples: List[VQASample]) -> Dict[str, int]:
+    """Infer strict image-level is_flooded label from training samples only (0=no, 1=yes)."""
+    out: Dict[str, int] = {}
+    for s in samples:
+        if s.shared_task != "is_flooded":
+            continue
+        orig_q = str(s.meta.get("original_question", s.question)).lower()
+        if "mostly" in orig_q:
+            continue
+        if s.answer == "yes":
+            out[s.image_id] = 1
+        elif s.answer == "no" and s.image_id not in out:
+            out[s.image_id] = 0
+    return out
+
+
+def _build_bldg_flooded_map(samples: List[VQASample]) -> Dict[str, int]:
+    """Infer binary `any flooded building` from training `building_condition` questions only."""
+    out: Dict[str, int] = {}
+    for s in samples:
+        if s.category != "building_condition":
+            continue
+        q = s.question.lower()
+        if "any" in q and "flooded" in q and "non" not in q:
+            if s.answer == "yes":
+                out[s.image_id] = 1
+            elif s.answer == "no" and s.image_id not in out:
+                out[s.image_id] = 0
+    return out
+
+
+def _dfl_loss(logits: torch.Tensor, targets: torch.Tensor, max_bin: int) -> torch.Tensor:
+    """Distribution Focal Loss: interpolated CE between floor(y) and ceil(y)."""
+    y = targets.float().clamp(0.0, float(max_bin))
+    lo = y.floor().long()
+    hi = (lo + 1).clamp(max=max_bin)
+    w_hi = y - lo.float()
+    w_lo = 1.0 - w_hi
+    log_p = F.log_softmax(logits.float(), dim=-1)
+    nll_lo = -log_p.gather(1, lo.unsqueeze(1)).squeeze(1)
+    nll_hi = -log_p.gather(1, hi.unsqueeze(1)).squeeze(1)
+    return (w_lo * nll_lo + w_hi * nll_hi).mean()
+
+
+class _SingleQADataset(Dataset):
+    def __init__(
+        self,
+        samples: List[VQASample],
+        transform,
+        tokenizer: SimpleWordTokenizer,
+        ans2idx: Dict[str, int],
+        img_flood_map: Dict[str, int],
+        img_bldg_fld_map: Dict[str, int],
+        image_cache: Optional[Dict[str, Any]] = None,
+        img_size: int = 224,
+    ):
+        self.samples = samples
+        self.transform = transform
+        self.ans2idx = ans2idx
+        self.ids, self.masks = tokenizer.batch_encode([s.question for s in samples])
+        self.slots = [_count_slot(s) for s in samples]
+        self.img_flood_map = img_flood_map
+        self.img_bldg_fld_map = img_bldg_fld_map
+        self.image_cache = image_cache
+        self.img_size = img_size
+
+    def __len__(self) -> int:
+        return len(self.samples)
+
+    def __getitem__(self, idx: int) -> Dict[str, Any]:
+        s = self.samples[idx]
+        if self.image_cache is not None:
+            key = s.image_path or s.image_id
+            img = self.image_cache.get(key)
+            if img is None:
+                img = pil_to_uint8_tensor(s.load_image(), img_size=self.img_size)
+                self.image_cache[key] = img
+        else:
+            img = self.transform(s.load_image())
+        cls_target = self.ans2idx.get(s.answer, -100) if not s.is_counting else -100
+        num_target = float(s.answer_num) if (s.is_counting and s.answer_num is not None) else -1.0
+        return {
+            "pixel_values": img,
+            "input_ids": self.ids[idx],
+            "attention_mask": self.masks[idx],
+            "cls_target": torch.tensor(cls_target, dtype=torch.long),
+            "num_target": torch.tensor(num_target, dtype=torch.float32),
+            "is_counting": torch.tensor(1 if s.is_counting else 0, dtype=torch.long),
+            "count_slot": torch.tensor(self.slots[idx], dtype=torch.long),
+            "img_is_flooded": torch.tensor(self.img_flood_map.get(s.image_id, -1), dtype=torch.long),
+            "img_has_fld_bldg": torch.tensor(self.img_bldg_fld_map.get(s.image_id, -1), dtype=torch.long),
+        }
+
+
+class _MultiQImageDataset(Dataset):
+    """Packs each unique image together with ALL its QA pairs (1 vision forward pass per image)."""
+
+    def __init__(
+        self,
+        samples: List[VQASample],
+        transform,
+        tokenizer: SimpleWordTokenizer,
+        ans2idx: Dict[str, int],
+        img_flood_map: Dict[str, int],
+        img_bldg_fld_map: Dict[str, int],
+        image_cache: Optional[Dict[str, Any]] = None,
+        img_size: int = 224,
+    ):
+        self.transform = transform
+        self.ans2idx = ans2idx
+        self.img_flood_map = img_flood_map
+        self.img_bldg_fld_map = img_bldg_fld_map
+        self.image_cache = image_cache
+        self.img_size = img_size
+
+        ids_all, masks_all = tokenizer.batch_encode([s.question for s in samples])
+        by_img: Dict[str, List[int]] = defaultdict(list)
+        for idx, s in enumerate(samples):
+            by_img[s.image_id].append(idx)
+
+        self.groups: List[Dict[str, Any]] = []
+        for iid in sorted(by_img.keys()):
+            idxs = by_img[iid]
+            rep = samples[idxs[0]]
+            self.groups.append(
+                {
+                    "image_id": iid,
+                    "rep": rep,
+                    "sample_idxs": idxs,
+                    "ids": ids_all[idxs],
+                    "masks": masks_all[idxs],
+                    "cls_targets": torch.tensor(
+                        [ans2idx.get(samples[i].answer, -100) if not samples[i].is_counting else -100 for i in idxs],
+                        dtype=torch.long,
+                    ),
+                    "num_targets": torch.tensor(
+                        [float(samples[i].answer_num) if (samples[i].is_counting and samples[i].answer_num is not None) else -1.0 for i in idxs],
+                        dtype=torch.float32,
+                    ),
+                    "is_counting": torch.tensor([1 if samples[i].is_counting else 0 for i in idxs], dtype=torch.long),
+                    "count_slot": torch.tensor([_count_slot(samples[i]) for i in idxs], dtype=torch.long),
+                    "img_is_flooded": int(img_flood_map.get(iid, -1)),
+                    "img_has_fld_bldg": int(img_bldg_fld_map.get(iid, -1)),
+                }
+            )
+
+    def __len__(self) -> int:
+        return len(self.groups)
+
+    def __getitem__(self, idx: int) -> Dict[str, Any]:
+        g = self.groups[idx]
+        rep = g["rep"]
+        if self.image_cache is not None:
+            key = rep.image_path or rep.image_id
+            img = self.image_cache.get(key)
+            if img is None:
+                img = pil_to_uint8_tensor(rep.load_image(), img_size=self.img_size)
+                self.image_cache[key] = img
+        else:
+            img = self.transform(rep.load_image())
+        return {
+            "pixel_values": img,
+            "ids": g["ids"],
+            "masks": g["masks"],
+            "cls_targets": g["cls_targets"],
+            "num_targets": g["num_targets"],
+            "is_counting": g["is_counting"],
+            "count_slot": g["count_slot"],
+            "img_is_flooded": g["img_is_flooded"],
+            "img_has_fld_bldg": g["img_has_fld_bldg"],
+            "sample_idxs": g["sample_idxs"],
+        }
+
+
+def _collate_multi_q(items: List[Dict[str, Any]]) -> Dict[str, Any]:
+    pv = torch.stack([it["pixel_values"] for it in items], dim=0)
+    ids = torch.cat([it["ids"] for it in items], dim=0)
+    masks = torch.cat([it["masks"] for it in items], dim=0)
+    cls_t = torch.cat([it["cls_targets"] for it in items], dim=0)
+    num_t = torch.cat([it["num_targets"] for it in items], dim=0)
+    is_cnt = torch.cat([it["is_counting"] for it in items], dim=0)
+    c_slot = torch.cat([it["count_slot"] for it in items], dim=0)
+    img_indices = torch.cat([torch.full((it["ids"].shape[0],), bi, dtype=torch.long) for bi, it in enumerate(items)], dim=0)
+    img_is_fld = torch.tensor([it["img_is_flooded"] for it in items], dtype=torch.long)
+    img_has_fb = torch.tensor([it["img_has_fld_bldg"] for it in items], dtype=torch.long)
+    sample_idxs = [si for it in items for si in it["sample_idxs"]]
+    return {
+        "pixel_values": pv,
+        "input_ids": ids,
+        "attention_mask": masks,
+        "cls_target": cls_t,
+        "num_target": num_t,
+        "is_counting": is_cnt,
+        "count_slot": c_slot,
+        "img_indices": img_indices,
+        "img_is_flooded_per_img": img_is_fld,
+        "img_has_fld_bldg_per_img": img_has_fb,
+        "img_is_flooded": img_is_fld[img_indices],
+        "img_has_fld_bldg": img_has_fb[img_indices],
+        "sample_idxs": sample_idxs,
+    }
 
 
 class _TinyCNN4Scale(nn.Module):

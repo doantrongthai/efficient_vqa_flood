@@ -1,43 +1,51 @@
-"""Unified HuggingFace Edge VLM adapter (T4 16GB safe: NF4 4-bit + LoRA).
+"""Unified HuggingFace Classic & Edge VLM adapters (T4 16GB ready).
 
 Supports:
-  - `vilt`    : dandelin/vilt-b32-finetuned-vqa (bridge to FloodNet & AIFloodSense papers)
-  - `blip2`   : Salesforce/blip2-opt-2.7b (zero-shot & LoRA)
-  - `smolvlm` : HuggingFaceTB/SmolVLM-500M-Instruct, SmolVLM-Instruct (2B)
-  - `qwen_vl` : Qwen/Qwen2-VL-2B-Instruct, Qwen2.5-VL-3B-Instruct, Qwen2.5-VL-7B-Instruct
+  - `vilt`    :
+      * `vilt_b32` on `aifloodsense`: exact `arXiv:2512.17432` Sec 4.3 (`dandelin/vilt-b32-mlm`,
+        native `ViltProcessor`, `eff_bs=72` via `18x4`, `lr=5e-6`, `60` epochs, native ViLT BCE loss).
+      * `kane2022_vilt`: exact `sahilkhose/floodnet_vqa` `Floodnet_vilt.ipynb` (`dandelin/vilt-b32-finetuned-vqa`
+        with frozen ViLT backbone + appended `LayerNorm(3129)->GELU->Linear(3129, C)` head, `512x512`,
+        `max_length=40`, `bs=1`, `AdamW(lr=5e-5)`, `CrossEntropyLoss`, `5` epochs).
+      * `vilt_b32` default: end-to-end `dandelin/vilt-b32-finetuned-vqa` with target-vocab head adaptation.
+  - `blip2`   : `Salesforce/blip2-opt-2.7b` (zero-shot & exact `arXiv:2512.17432` Sec 4.3 FP16 rank-8 LoRA
+                `r=8, alpha=16, dropout=0.05` on `q_proj, v_proj`, full 32-query-token prompt masking + `</s>` EOS).
+  - `smolvlm` : `HuggingFaceTB/SmolVLM-500M-Instruct`, `SmolVLM-Instruct` (2B)
+  - `qwen_vl` : `Qwen/Qwen2-VL-2B-Instruct`, `Qwen2.5-VL-3B-Instruct`, `Qwen2.5-VL-7B-Instruct`
 """
 
 from __future__ import annotations
 
 import math
+from pathlib import Path
+import random
 import time
 from typing import Any, Dict, List, Optional
 
-import torch
-import torch.nn.functional as F
-
-from floodvqa.models.base import BaseVQAModel, Prediction, make_prediction, register_model
-from floodvqa.models.fusion_baseline import _count_torch_params
-from floodvqa.schema import VQASample
-from floodvqa.utils import atomic_torch_save, load_resume_checkpoint
-
-
 from PIL import Image
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
 from tqdm.auto import tqdm
+
+from floodvqa.models.base import BaseVQAModel, Prediction, _count_torch_params, make_prediction, register_model
+from floodvqa.schema import VQASample
+from floodvqa.utils import atomic_torch_save, ensure_dir, load_json, load_resume_checkpoint, save_json
 
 
 def _resize_to_target(img: Image.Image, img_size: int) -> Image.Image:
-    """Enforce uniform image resolution across ALL models for fair benchmarking (default 224x224)."""
-    if img.size != (img_size, img_size):
-        return img.resize((img_size, img_size), Image.BICUBIC)
-    return img
+    """Resize PIL RGB image when uniform resolution is requested."""
+    rgb = img.convert("RGB")
+    if rgb.size != (img_size, img_size):
+        return rgb.resize((img_size, img_size), Image.BICUBIC)
+    return rgb
 
 
 def _format_concise_prompt(sample: VQASample) -> str:
-    """Short, deterministic instruction yielding parseable answers for exact-match & counting."""
+    """Short, deterministic instruction yielding parseable answers for zero-shot / instruction VLMs."""
     if sample.is_counting:
         return f"{sample.question}\nReply with only a single non-negative integer."
-    if sample.category in {"yes_no", "sky_presence", "risk_assessment"}:
+    if sample.category in {"yes_no", "sky_presence", "risk_assessment", "change_detection"}:
         return f"{sample.question}\nReply with only 'yes' or 'no'."
     if sample.category == "environment_type":
         return f"{sample.question}\nReply with only 'rural' or 'urban/peri-urban'."
@@ -60,15 +68,24 @@ def _compute_gen_confidence(scores: Optional[tuple]) -> float:
 
 @register_model("vilt")
 class ViLTModel(BaseVQAModel):
-    """ViLT-B/32 VQA model (supports zero-shot and supervised fine-tuning on T4)."""
+    """ViLT-B/32 VQA adapter supporting AIFloodSense (`vilt-b32-mlm`), Kane2022 (`Floodnet_vilt.ipynb`), and zero-shot."""
 
     def __init__(self, model_name: str, preset: Dict[str, Any], cfg, device: str):
         super().__init__(model_name, preset, cfg, device)
         self.processor = None
         self.model = None
         self.img_size = int(preset.get("img_size", 224))
+        self.use_native_processor = bool(preset.get("use_native_processor", False))
         self.adapt_head_to_vocab = bool(preset.get("adapt_head_to_vocab", True))
+        self.head_mode = str(preset.get("head_mode", "replace_warmstart" if self.adapt_head_to_vocab else "fixed_vqa_v2"))
+        default_loss = "hf_bce" if "mlm" in str(preset.get("hf_model_id", "")).lower() else "ce"
+        self.loss_type = str(preset.get("loss_type", default_loss))
+        self.max_text_len: Optional[int] = int(preset["max_text_len"]) if preset.get("max_text_len") is not None else None
+        self.padding_mode = str(preset.get("padding_mode", "longest"))
+        self.grad_norm_clip = float(preset.get("grad_norm_clip", cfg.max_grad_norm))
+        self.reproduce_totensor_bug = bool(preset.get("reproduce_totensor_bug", False))
         self.id2label: Dict[int, str] = {}
+        self._head_adapted = False
         self._logged_input_shape = False
 
     def _ensure_loaded(self):
@@ -78,21 +95,76 @@ class ViLTModel(BaseVQAModel):
 
         mid = self.preset["hf_model_id"]
         self.processor = ViltProcessor.from_pretrained(mid)
-        if hasattr(self.processor, "image_processor") and hasattr(self.processor.image_processor, "do_resize"):
+        if not self.use_native_processor and hasattr(self.processor, "image_processor") and hasattr(self.processor.image_processor, "do_resize"):
             self.processor.image_processor.do_resize = False
         self.model = ViltForQuestionAnswering.from_pretrained(mid).to(self.device)
         self.id2label = {int(k): str(v) for k, v in self.model.config.id2label.items()}
 
+    def _prepare_image(self, sample: VQASample):
+        img = sample.load_image().convert("RGB")
+        if self.use_native_processor:
+            return img
+        if self.reproduce_totensor_bug:
+            from torchvision import transforms as T
+
+            return T.Compose([T.ToTensor(), T.Resize((self.img_size, self.img_size), antialias=False)])(img)
+        return _resize_to_target(img, self.img_size)
+
+    def _encode_batch(self, samples: List[VQASample]):
+        assert self.processor is not None
+        imgs = [self._prepare_image(s) for s in samples]
+        qs = [s.question for s in samples]
+        kwargs: Dict[str, Any] = {
+            "return_tensors": "pt",
+            "truncation": True,
+        }
+        if self.max_text_len is not None:
+            kwargs["max_length"] = self.max_text_len
+            kwargs["padding"] = self.padding_mode
+        else:
+            kwargs["padding"] = True
+        enc = self.processor(imgs, qs, **kwargs).to(self.device)
+        if not self._logged_input_shape and "pixel_values" in enc:
+            print(f"[{self.model_name}] Verified runtime pixel_values shape: {tuple(enc['pixel_values'].shape)}", flush=True)
+            self._logged_input_shape = True
+        return enc
+
     def _adapt_classifier_head(self, train_samples: List[VQASample]) -> int:
-        """Replace ViLT's final linear layer with target-dataset vocab (warm-starting overlapping VQA-v2 rows)."""
+        """Adapt ViLT classifier according to `self.head_mode`."""
         assert self.model is not None
+        if self._head_adapted:
+            return len(self.id2label)
         vocab = sorted({s.answer for s in train_samples})
         if not vocab:
             vocab = ["yes", "no"]
+
+        if self.head_mode == "kane2022_append_frozen":
+            # Exact `Floodnet_vilt.ipynb` Cell 12: append LayerNorm(3129) -> GELU -> Linear(3129, C) & freeze ViLT backbone
+            in_dim = int(self.model.classifier[-1].out_features)
+            self.model.classifier.append(nn.LayerNorm((in_dim,), eps=1e-5, elementwise_affine=True).to(self.device))
+            self.model.classifier.append(nn.GELU().to(self.device))
+            self.model.classifier.append(nn.Linear(in_dim, len(vocab)).to(self.device))
+            for p in self.model.parameters():
+                p.requires_grad = False
+            for p in self.model.classifier.parameters():
+                p.requires_grad = True
+            self.id2label = {i: a for i, a in enumerate(vocab)}
+            self.model.config.num_labels = len(vocab)
+            self.model.config.id2label = dict(self.id2label)
+            self.model.config.label2id = {a: i for i, a in self.id2label.items()}
+            self._head_adapted = True
+            print(
+                f"[ViLT] Kane2022 official frozen-backbone mode: appended LayerNorm({in_dim})->GELU->Linear({in_dim}, {len(vocab)}); "
+                f"trainable={sum(p.numel() for p in self.model.parameters() if p.requires_grad):,} params.",
+                flush=True,
+            )
+            return len(vocab)
+
+        # Standard end-to-end head replacement (`dandelin/vilt-b32-mlm` fresh head OR `vilt-b32-finetuned-vqa` warm-start)
         old_label2id = {v.lower(): k for k, v in self.id2label.items()}
         old_head = self.model.classifier[-1]
         in_features = int(old_head.in_features)
-        new_head = torch.nn.Linear(in_features, len(vocab)).to(self.device)
+        new_head = nn.Linear(in_features, len(vocab)).to(self.device)
         copied = 0
         with torch.no_grad():
             for new_idx, ans in enumerate(vocab):
@@ -107,9 +179,10 @@ class ViLTModel(BaseVQAModel):
         self.model.config.num_labels = len(vocab)
         self.model.config.id2label = dict(self.id2label)
         self.model.config.label2id = {a: i for i, a in self.id2label.items()}
+        self._head_adapted = True
         print(
-            f"[ViLT] Adapted classifier head to {len(vocab)} target answers "
-            f"(warm-started {copied} overlapping VQA-v2 rows; ZERO train samples dropped).",
+            f"[ViLT] Adapted classifier head ({self.preset.get('hf_model_id')}) to {len(vocab)} target answers "
+            f"(warm-started {copied} overlapping rows; loss={self.loss_type}; native_proc={self.use_native_processor}).",
             flush=True,
         )
         return len(vocab)
@@ -118,10 +191,10 @@ class ViLTModel(BaseVQAModel):
         self._ensure_loaded()
         assert self.model is not None and self.processor is not None
 
-        if self.adapt_head_to_vocab:
+        if self.head_mode != "fixed_vqa_v2" and self.adapt_head_to_vocab:
             self._adapt_classifier_head(train_samples)
             trainable = list(train_samples)
-            use_ce = True
+            use_ce = self.loss_type == "ce"
         else:
             label2id = {v.lower(): k for k, v in self.id2label.items()}
             trainable = [s for s in train_samples if s.answer.lower() in label2id]
@@ -134,8 +207,12 @@ class ViLTModel(BaseVQAModel):
             return {"trained": False, "epochs": 0, "history": []}
 
         label2id = {v.lower(): k for k, v in self.id2label.items()}
-        optimizer = torch.optim.AdamW(self.model.parameters(), lr=min(self.cfg.lr, 5e-5), weight_decay=self.cfg.weight_decay)
-        bs = max(2, min(self.cfg.batch_size, 16))
+        trainable_params = [p for p in self.model.parameters() if p.requires_grad]
+        lr = float(self.cfg.lr)
+        bs = max(1, int(self.cfg.batch_size))
+        accum = max(1, int(self.cfg.grad_accum_steps))
+        optimizer = torch.optim.AdamW(trainable_params, lr=lr, weight_decay=self.cfg.weight_decay)
+
         history: List[Dict[str, Any]] = []
         best_acc = -1.0
         best_state = None
@@ -154,39 +231,48 @@ class ViLTModel(BaseVQAModel):
             print(f"[{self.model_name}] Resumed from epoch {resumed_from}/{self.cfg.epochs} (best_val={best_acc:.5f})", flush=True)
 
         for ep in range(start_epoch, self.cfg.epochs + 1):
+            t0 = time.perf_counter()
             self.model.train()
             rng = list(range(len(trainable)))
-            import random
-
             random.Random(self.cfg.seed + ep).shuffle(rng)
             total_loss = 0.0
-            steps = 0
-            pbar = tqdm(range(0, len(rng), bs), desc=f"[{self.model_name}] Ep {ep}/{self.cfg.epochs}", leave=False)
-            for start in pbar:
+            n_batches = max(1, math.ceil(len(rng) / float(bs)))
+            optimizer.zero_grad(set_to_none=True)
+
+            pbar = tqdm(enumerate(range(0, len(rng), bs), start=1), total=n_batches, desc=f"[{self.model_name}] Ep {ep}/{self.cfg.epochs}", leave=False)
+            for step_idx, start in pbar:
                 batch_s = [trainable[i] for i in rng[start : start + bs]]
-                imgs = [_resize_to_target(s.load_image(), self.img_size) for s in batch_s]
-                qs = [s.question for s in batch_s]
-                enc = self.processor(imgs, qs, return_tensors="pt", padding=True, truncation=True).to(self.device)
-                if not self._logged_input_shape and "pixel_values" in enc:
-                    print(f"[{self.model_name}] Verified runtime pixel_values shape: {tuple(enc['pixel_values'].shape)}", flush=True)
-                    self._logged_input_shape = True
-                optimizer.zero_grad(set_to_none=True)
+                enc = self._encode_batch(batch_s)
                 if use_ce:
                     logits = self.model(**enc).logits
                     target_idx = torch.tensor([label2id[s.answer.lower()] for s in batch_s], dtype=torch.long, device=self.device)
-                    loss = F.cross_entropy(logits, target_idx)
+                    raw_loss = F.cross_entropy(logits, target_idx)
                 else:
                     targets = torch.zeros((len(batch_s), len(self.id2label)), device=self.device)
                     for bi, s in enumerate(batch_s):
                         targets[bi, label2id[s.answer.lower()]] = 1.0
-                    loss = self.model(**enc, labels=targets).loss
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.cfg.max_grad_norm)
-                optimizer.step()
-                total_loss += float(loss.detach().cpu())
-                steps += 1
-                pbar.set_postfix(loss=f"{total_loss / steps:.4f}")
-            ep_info: Dict[str, Any] = {"epoch": ep, "train_loss": round(total_loss / max(1, steps), 5)}
+                    out = self.model(**enc, labels=targets)
+                    raw_loss = out.loss if getattr(out, "loss", None) is not None else (
+                        F.binary_cross_entropy_with_logits(out.logits, targets, reduction="mean") * targets.shape[1]
+                    )
+
+                rem = n_batches % accum
+                cur_accum = rem if (rem != 0 and step_idx > (n_batches - rem)) else accum
+                (raw_loss / float(cur_accum)).backward()
+                total_loss += float(raw_loss.detach().cpu())
+
+                if step_idx % accum == 0 or step_idx == n_batches:
+                    if self.grad_norm_clip > 0:
+                        torch.nn.utils.clip_grad_norm_(trainable_params, self.grad_norm_clip)
+                    optimizer.step()
+                    optimizer.zero_grad(set_to_none=True)
+                pbar.set_postfix(loss=f"{total_loss / step_idx:.4f}")
+
+            ep_info: Dict[str, Any] = {
+                "epoch": ep,
+                "train_loss": round(total_loss / max(1, n_batches), 5),
+                "epoch_sec": round(time.perf_counter() - t0, 2),
+            }
             if val_samples:
                 vp = self.predict(val_samples)
                 vacc = sum(1 for p in vp if p.correct) / max(1, len(vp))
@@ -196,8 +282,6 @@ class ViLTModel(BaseVQAModel):
                     best_state = {k: v.detach().cpu().clone() for k, v in self.model.state_dict().items()}
             history.append(ep_info)
             if self.cfg.resume_training and self.cfg.resume_dir:
-                from pathlib import Path
-
                 atomic_torch_save(
                     {
                         "epoch": ep,
@@ -214,39 +298,52 @@ class ViLTModel(BaseVQAModel):
         if best_state is not None:
             self.model.load_state_dict({k: v.to(self.device) for k, v in best_state.items()})
         self.train_history = history
-        return {"trained": True, "epochs": self.cfg.epochs, "resumed_from_epoch": resumed_from, "best_val_acc": best_acc, "history": history}
+        return {
+            "trained": True,
+            "epochs": self.cfg.epochs,
+            "resumed_from_epoch": resumed_from,
+            "best_val_acc": best_acc if best_state is not None else None,
+            "hf_model_id": self.preset.get("hf_model_id"),
+            "head_mode": self.head_mode,
+            "loss_type": "ce" if use_ce else "hf_bce",
+            "effective_batch_size": bs * accum,
+            "lr_used": lr,
+            "history": history,
+        }
 
     @torch.no_grad()
     def predict(self, samples: List[VQASample]) -> List[Prediction]:
+        if not samples:
+            return []
         self._ensure_loaded()
         assert self.model is not None and self.processor is not None
         self.model.eval()
+        eval_bs = 1 if len(samples) == 1 else max(1, int(self.cfg.eval_batch_size))
         preds: List[Prediction] = []
-        it = tqdm(samples, desc=f"[{self.model_name}] Eval", leave=False) if len(samples) >= 8 else samples
-        for s in it:
-            t_io0 = time.perf_counter()
-            img = _resize_to_target(s.load_image(), self.img_size)
+        rng = range(0, len(samples), eval_bs)
+        it = tqdm(rng, desc=f"[{self.model_name}] Eval", leave=False) if len(samples) >= 16 else rng
+        for start in it:
+            batch_s = samples[start : start + eval_bs]
             t0 = time.perf_counter()
-            enc = self.processor(img, s.question, return_tensors="pt", truncation=True).to(self.device)
-            if not self._logged_input_shape and "pixel_values" in enc:
-                print(f"[{self.model_name}] Verified runtime pixel_values shape: {tuple(enc['pixel_values'].shape)}", flush=True)
-                self._logged_input_shape = True
+            enc = self._encode_batch(batch_s)
             t1 = time.perf_counter()
             logits = self.model(**enc).logits
-            probs = F.softmax(logits[0].float(), dim=-1)
-            conf, idx = probs.max(dim=-1)
-            raw = self.id2label.get(int(idx.item()), "")
+            probs = F.softmax(logits.float(), dim=-1)
+            confs, idxs = probs.max(dim=-1)
             t2 = time.perf_counter()
-            preds.append(
-                make_prediction(
-                    s,
-                    raw_prediction=raw,
-                    confidence=float(conf.item()),
-                    latency_ms=(t2 - t0) * 1000.0,
-                    preprocess_ms=(t1 - t0) * 1000.0,
-                    head_or_decode_ms=(t2 - t1) * 1000.0,
+            n_b = max(1, len(batch_s))
+            for i, s in enumerate(batch_s):
+                raw = self.id2label.get(int(idxs[i].item()), "")
+                preds.append(
+                    make_prediction(
+                        s,
+                        raw_prediction=raw,
+                        confidence=float(confs[i].item()),
+                        latency_ms=((t2 - t0) * 1000.0) / n_b,
+                        preprocess_ms=((t1 - t0) * 1000.0) / n_b,
+                        head_or_decode_ms=((t2 - t1) * 1000.0) / n_b,
+                    )
                 )
-            )
         return preds
 
     def parameter_summary(self) -> Dict[str, Any]:
@@ -258,29 +355,47 @@ class ViLTModel(BaseVQAModel):
     def save_checkpoint(self, ckpt_dir: str) -> None:
         if self.model is None:
             return
-        from pathlib import Path
-        from floodvqa.utils import ensure_dir
-
         out = ensure_dir(Path(ckpt_dir))
+        if self.head_mode == "kane2022_append_frozen":
+            torch.save(self.model.state_dict(), out / "vilt_kane2022_state.pt")
+            save_json(
+                {
+                    "head_mode": self.head_mode,
+                    "id2label": {str(k): v for k, v in self.id2label.items()},
+                    "hf_model_id": self.preset["hf_model_id"],
+                },
+                out / "vilt_meta.json",
+            )
+            return
         self.model.save_pretrained(str(out))
         if self.processor is not None:
             self.processor.save_pretrained(str(out))
 
     def load_checkpoint(self, ckpt_dir: str) -> None:
-        from pathlib import Path
-        from peft import PeftModel
-        from transformers import ViltForQuestionAnswering, ViltProcessor
-
         p = Path(ckpt_dir)
-        if (p / "adapter_config.json").exists():
+        if (p / "vilt_kane2022_state.pt").exists():
+            meta = load_json(p / "vilt_meta.json")
+            self._ensure_loaded()
+            vocab = [meta["id2label"][str(i)] for i in range(len(meta["id2label"]))]
+            dummy_samples = [VQASample(str(i), "ds", "train", "im", "q", a, a, "yes_no") for i, a in enumerate(vocab)]
+            self._adapt_classifier_head(dummy_samples)
+            self.id2label = {int(k): str(v) for k, v in meta["id2label"].items()}
+            state = torch.load(p / "vilt_kane2022_state.pt", map_location=self.device, weights_only=True)
+            self.model.load_state_dict(state)
+        elif (p / "adapter_config.json").exists():
+            from peft import PeftModel
+
             self._ensure_loaded()
             self.model = PeftModel.from_pretrained(self.model, str(p))
         elif (p / "config.json").exists():
+            from transformers import ViltForQuestionAnswering, ViltProcessor
+
             self.processor = ViltProcessor.from_pretrained(str(p))
-            if hasattr(self.processor, "image_processor") and hasattr(self.processor.image_processor, "do_resize"):
+            if not self.use_native_processor and hasattr(self.processor, "image_processor") and hasattr(self.processor.image_processor, "do_resize"):
                 self.processor.image_processor.do_resize = False
             self.model = ViltForQuestionAnswering.from_pretrained(str(p)).to(self.device)
             self.id2label = {int(k): str(v) for k, v in self.model.config.id2label.items()}
+            self._head_adapted = True
         else:
             raise NotImplementedError(f"Expected HF model or PEFT adapter checkpoint under {p}.")
 
@@ -298,6 +413,17 @@ class _GenerativeHFVLMBase(BaseVQAModel):
             bool(cfg.load_in_4bit) if cfg.load_in_4bit is not None else bool(preset.get("load_in_4bit", False))
         ) and (device == "cuda")
         self._logged_input_shape = False
+
+    def _resolved_lora_hparams(self) -> Dict[str, Any]:
+        r = int(self.cfg.lora_r) if self.cfg.lora_r is not None else int(self.preset.get("lora_r", 16))
+        alpha = int(self.cfg.lora_alpha) if self.cfg.lora_alpha is not None else int(self.preset.get("lora_alpha", 2 * r))
+        dropout = float(self.cfg.lora_dropout) if self.cfg.lora_dropout is not None else float(self.preset.get("lora_dropout", 0.05))
+        return {
+            "r": r,
+            "lora_alpha": alpha,
+            "lora_dropout": dropout,
+            "target_modules": list(self.preset.get("lora_target_modules", ["q_proj", "v_proj"])),
+        }
 
     def _quant_config(self):
         if not self.use_4bit:
@@ -318,13 +444,19 @@ class _GenerativeHFVLMBase(BaseVQAModel):
 
         if self.use_4bit:
             self.model = prepare_model_for_kbit_training(self.model)
+        lh = self._resolved_lora_hparams()
         lcfg = LoraConfig(
-            r=self.cfg.lora_r,
-            lora_alpha=self.cfg.lora_alpha,
-            lora_dropout=self.cfg.lora_dropout,
-            target_modules=self.preset.get("lora_target_modules", ["q_proj", "v_proj"]),
+            r=lh["r"],
+            lora_alpha=lh["lora_alpha"],
+            lora_dropout=lh["lora_dropout"],
+            target_modules=lh["target_modules"],
             bias="none",
             task_type="CAUSAL_LM",
+        )
+        print(
+            f"[{self.model_name}] Attaching LoRA: r={lh['r']}, alpha={lh['lora_alpha']}, "
+            f"dropout={lh['lora_dropout']}, targets={lh['target_modules']}, 4bit={self.use_4bit}",
+            flush=True,
         )
         self.model = get_peft_model(self.model, lcfg)
         self.model.print_trainable_parameters()
@@ -392,7 +524,6 @@ class _GenerativeHFVLMBase(BaseVQAModel):
         best_trainable_state = None
         start_epoch = 1
         resumed_from = 0
-        import random
 
         resume_ckpt = load_resume_checkpoint(self.cfg.resume_dir) if self.cfg.resume_training else None
         if resume_ckpt is not None and "trainable_state" in resume_ckpt:
@@ -408,7 +539,6 @@ class _GenerativeHFVLMBase(BaseVQAModel):
             start_epoch = resumed_from + 1
             print(f"[{self.model_name}] Resumed LoRA/trainable state from epoch {resumed_from}/{self.cfg.epochs} (best_val_sub={best_score:.5f})", flush=True)
 
-        # Deterministic fixed validation slice for checkpoint selection
         val_slice = []
         if val_samples:
             max_v = int(self.preset.get("val_select_cap", 100))
@@ -432,7 +562,6 @@ class _GenerativeHFVLMBase(BaseVQAModel):
                 batch = self._prepare_train_inputs(train_samples[idx])
                 self._log_runtime_image_shape(batch)
                 out = self.model(**batch)
-                # Normalize final partial accumulation window accurately
                 rem = n_tr % accum
                 is_last_window = rem != 0 and step > (n_tr - rem)
                 cur_accum = rem if is_last_window else accum
@@ -463,8 +592,6 @@ class _GenerativeHFVLMBase(BaseVQAModel):
                     self.model.config.use_cache = False
             history.append(ep_info)
             if self.cfg.resume_training and self.cfg.resume_dir:
-                from pathlib import Path
-
                 atomic_torch_save(
                     {
                         "epoch": ep,
@@ -488,6 +615,8 @@ class _GenerativeHFVLMBase(BaseVQAModel):
             "epochs": self.cfg.epochs,
             "resumed_from_epoch": resumed_from,
             "best_val_acc_subset": best_score if best_trainable_state is not None else None,
+            "lora": self._resolved_lora_hparams() if (self.cfg.use_lora and self.cfg.run_mode != "zero_shot") else None,
+            "use_4bit": self.use_4bit,
             "history": history,
         }
 
@@ -498,6 +627,12 @@ class _GenerativeHFVLMBase(BaseVQAModel):
         self.model.eval()
         if hasattr(self.model, "config") and hasattr(self.model.config, "use_cache"):
             self.model.config.use_cache = True
+        tok = getattr(self.processor, "tokenizer", None)
+        gen_extra: Dict[str, Any] = {}
+        if tok is not None and getattr(tok, "eos_token_id", None) is not None:
+            gen_extra["eos_token_id"] = tok.eos_token_id
+            if getattr(tok, "pad_token_id", None) is not None:
+                gen_extra["pad_token_id"] = tok.pad_token_id
         preds: List[Prediction] = []
         it = tqdm(samples, desc=f"[{self.model_name}] Eval", leave=False) if len(samples) >= 2 else samples
         for s in it:
@@ -514,6 +649,7 @@ class _GenerativeHFVLMBase(BaseVQAModel):
                 do_sample=False,
                 return_dict_in_generate=True,
                 output_scores=True,
+                **gen_extra,
             )
             if self.device == "cuda":
                 torch.cuda.synchronize()
@@ -541,16 +677,12 @@ class _GenerativeHFVLMBase(BaseVQAModel):
     def save_checkpoint(self, ckpt_dir: str) -> None:
         if self.model is None:
             return
-        from pathlib import Path
-        from floodvqa.utils import ensure_dir
-
         out = ensure_dir(Path(ckpt_dir))
         self.model.save_pretrained(str(out))
         if self.processor is not None:
             self.processor.save_pretrained(str(out))
 
     def load_checkpoint(self, ckpt_dir: str) -> None:
-        from pathlib import Path
         from peft import PeftModel
 
         p = Path(ckpt_dir)
@@ -567,7 +699,7 @@ class _GenerativeHFVLMBase(BaseVQAModel):
 
 @register_model("blip2")
 class BLIP2Model(_GenerativeHFVLMBase):
-    """Salesforce BLIP-2 (OPT-2.7B) adapter matching AIFloodSense baseline."""
+    """Salesforce BLIP-2 (OPT-2.7B) adapter matching AIFloodSense (`arXiv:2512.17432` Sec 4.3)."""
 
     def _ensure_loaded(self):
         if self.model is not None:
@@ -588,18 +720,32 @@ class BLIP2Model(_GenerativeHFVLMBase):
         if self.device != "cuda":
             self.model = self.model.to(self.device)
 
+    def _format_prompt(self, sample: VQASample) -> str:
+        # Use concise output format hint ONLY for zero-shot; supervised LoRA uses standard BLIP-2 VQA prompt!
+        use_concise = (self.cfg.run_mode == "zero_shot") or bool(self.preset.get("use_concise_instruction", False))
+        q = _format_concise_prompt(sample) if use_concise else sample.question
+        return f"Question: {q} Answer:"
+
     def _prepare_infer_inputs(self, sample: VQASample) -> Dict[str, Any]:
-        prompt = f"Question: {_format_concise_prompt(sample)} Answer:"
-        inputs = self.processor(images=_resize_to_target(sample.load_image(), self.img_size), text=prompt, return_tensors="pt")
+        img = _resize_to_target(sample.load_image(), self.img_size)
+        prompt = self._format_prompt(sample)
+        inputs = self.processor(images=img, text=prompt, return_tensors="pt")
         return self._move_inputs(inputs)
 
     def _prepare_train_inputs(self, sample: VQASample) -> Dict[str, Any]:
-        prompt = f"Question: {_format_concise_prompt(sample)} Answer:"
-        full_text = f"{prompt} {sample.answer}"
-        inputs = self.processor(images=_resize_to_target(sample.load_image(), self.img_size), text=full_text, return_tensors="pt")
-        p_ids = self.processor.tokenizer(prompt, return_tensors="pt")["input_ids"]
+        img = _resize_to_target(sample.load_image(), self.img_size)
+        prompt = self._format_prompt(sample)
+        tok = self.processor.tokenizer
+        eos = getattr(tok, "eos_token", None) or "</s>"
+        # Include EOS token so OPT-2.7B learns when to halt generation!
+        full_text = f"{prompt} {sample.answer}{eos}"
+        inputs = self.processor(images=img, text=full_text, return_tensors="pt")
+        # Measure prompt length through full Blip2Processor so all 32 prepended `<image>` query tokens are included!
+        p_inputs = self.processor(images=img, text=prompt, return_tensors="pt")
         labels = inputs["input_ids"].clone()
-        labels[:, : min(labels.shape[1], p_ids.shape[1])] = -100
+        prompt_len = int(p_inputs["input_ids"].shape[1])
+        mask_upto = min(max(0, int(labels.shape[1]) - 1), prompt_len)
+        labels[:, :mask_upto] = -100
         inputs["labels"] = labels
         return self._move_inputs(inputs)
 
@@ -658,7 +804,8 @@ class SmolVLMModel(_GenerativeHFVLMBase):
         inputs = self.processor(text=full_str, images=[img], return_tensors="pt")
         p_inputs = self.processor(text=prompt_str, images=[img], return_tensors="pt")
         labels = inputs["input_ids"].clone()
-        labels[:, : min(labels.shape[1], p_inputs["input_ids"].shape[1])] = -100
+        mask_upto = min(max(0, int(labels.shape[1]) - 1), int(p_inputs["input_ids"].shape[1]))
+        labels[:, :mask_upto] = -100
         inputs["labels"] = labels
         return self._move_inputs(inputs)
 
@@ -728,6 +875,7 @@ class QwenVLModel(_GenerativeHFVLMBase):
         inputs = self.processor(text=[full_str], images=[img], return_tensors="pt", padding=True)
         p_inputs = self.processor(text=[prompt_str], images=[img], return_tensors="pt", padding=True)
         labels = inputs["input_ids"].clone()
-        labels[:, : min(labels.shape[1], p_inputs["input_ids"].shape[1])] = -100
+        mask_upto = min(max(0, int(labels.shape[1]) - 1), int(p_inputs["input_ids"].shape[1]))
+        labels[:, :mask_upto] = -100
         inputs["labels"] = labels
         return self._move_inputs(inputs)

@@ -437,7 +437,9 @@ def load_aifloodsense(
                     raw_val = "no"
                 elif "presence" in low or "sky" in low or "oblique" in low:
                     raw_val = "yes"
-            q_text, cat, shared = AIFLOODSENSE_QUESTIONS[key]
+            default_q, cat, shared = AIFLOODSENSE_QUESTIONS[key]
+            # Preserve exact official AIFloodSense-VQA-*.csv question headers verbatim when column is a question
+            q_text = col_name.strip() if col_name.strip().endswith("?") else default_q
             ans_norm, is_cnt, ans_num = normalize_answer(raw_val, category=cat, question=q_text)
             # Track extreme building counts (>80) so paper users know if filtering matches AIFloodSense Table 8
             if is_cnt and ans_num is not None and ans_num > 80:

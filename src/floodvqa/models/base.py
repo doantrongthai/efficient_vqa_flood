@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass
+import math
 from typing import Any, Callable, Dict, List, Optional, Type
+
+import torch
+import torch.nn as nn
 
 from floodvqa.config import ExperimentConfig, get_model_presets
 from floodvqa.schema import VQASample, normalize_answer, parse_number
@@ -154,6 +158,45 @@ class BaseVQAModel(ABC):
         raise NotImplementedError(f"{self.__class__.__name__} does not implement load_checkpoint().")
 
 
+def _logical_param_count(p: torch.nn.Parameter) -> int:
+    """Return true logical parameter count, accounting for bitsandbytes 4-bit packed tensors."""
+    qs = getattr(p, "quant_state", None)
+    if qs is not None:
+        shape = getattr(qs, "shape", None)
+        if shape is None and isinstance(qs, dict):
+            shape = qs.get("shape")
+        if shape is not None:
+            return int(math.prod(int(d) for d in shape))
+        # Fallback if a 4-bit tensor lacks shape metadata: 2 packed 4-bit weights per uint8 byte
+        if p.dtype == torch.uint8:
+            return int(p.numel() * 2)
+    return int(p.numel())
+
+
+def _count_torch_params(module: nn.Module) -> Dict[str, Any]:
+    total = 0
+    trainable = 0
+    size_bytes = 0
+    has_quantized = False
+    for p in module.parameters():
+        n = _logical_param_count(p)
+        if n != p.numel():
+            has_quantized = True
+        total += n
+        size_bytes += p.numel() * p.element_size()
+        if p.requires_grad:
+            trainable += n
+    size_mb = size_bytes / (1024**2)
+    return {
+        "params_total": int(total),
+        "params_trainable": int(trainable),
+        "params_total_m": round(total / 1e6, 3),
+        "params_trainable_m": round(trainable / 1e6, 3),
+        "est_size_mb": round(size_mb, 2),
+        "quantized_4bit_detected": has_quantized,
+    }
+
+
 _MODEL_REGISTRY: Dict[str, Type[BaseVQAModel]] = {}
 
 
@@ -178,6 +221,9 @@ def build_model(cfg: ExperimentConfig, device: str) -> BaseVQAModel:
             f"Unknown MODEL_NAME='{cfg.model_name}'. Available presets: {sorted(presets.keys())}"
         )
     preset = dict(presets[cfg.model_name])
+    by_ds = preset.pop("by_dataset", None) or {}
+    if cfg.dataset_name in by_ds and isinstance(by_ds[cfg.dataset_name], dict):
+        preset.update(by_ds[cfg.dataset_name])
     preset.update(cfg.model_overrides)
     backend = preset["backend"]
     if backend not in _MODEL_REGISTRY:
