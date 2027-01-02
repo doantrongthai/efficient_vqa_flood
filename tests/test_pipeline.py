@@ -1270,3 +1270,72 @@ def test_rescuenet_zip_loader_and_binned_counts(tmp_path: Path):
     assert sr["metrics"]["counting"].get("rmse") is None
     assert sr["metrics"]["counting"]["n"] == 0
     assert sr["metrics"]["n_total"] == 3
+
+
+def test_floodgraph_hr_ablation_switches(tmp_path: Path):
+    """Verify every FloodGraph-HR ablation flag runs cleanly & preserves default champion layout."""
+    pv = torch.randn(2, 3, 224, 224)
+    ids = torch.ones(4, 8, dtype=torch.long)
+    mask = torch.ones(4, 8, dtype=torch.long)
+    img_idx = torch.tensor([0, 0, 1, 1], dtype=torch.long)
+
+    # 1. Pyramid stride ablations change spatial resolution cleanly and drop unused conv layers
+    for mode, expected_hw in (("stride4", (56, 56)), ("stride8", (28, 28)), ("stride16", (14, 14))):
+        net = FloodGraphHRNet(vocab_size=24, num_classes=6, vision_backbone="tiny_cnn", pretrained=False, img_size=224, pyr_mode=mode, ord_cols=(0, 1, 2)).eval()
+        with torch.no_grad():
+            f4, f8, f16, f32 = net.vision(pv)
+            pyr = net.pyramid(f4, f8, f16, f32)
+            assert pyr["p4"].shape[-2:] == expected_hw
+            out = net.predict_from_image_cache(net.encode_image_cache(pv), ids, mask, img_indices=img_idx)
+            assert torch.allclose(out["pred_total"], out["pred_flooded"] + out["pred_non_flooded"], atol=1e-5)
+
+    # 2. All single-component disable flags work on synthetic AIFloodSense end-to-end (fit + predict + ablation_config logged)
+    aifs_dir = tmp_path / "aifs_abl"
+    rows = []
+    for i in range(10):
+        _make_dummy_image(aifs_dir / "images" / f"a_{i}.jpg", size=(224, 224), color=(i * 19 % 255, 110, 140))
+        flooded = "yes" if i % 2 == 0 else "no"
+        tot = 0 if i == 1 else (4 + i * 2)
+        fld = (tot // 2) if (flooded == "yes" and tot > 0) else 0
+        env = "low" if i % 3 == 0 else ("moderate" if i % 3 == 1 else "high")
+        rows.append({"image": f"a_{i}.jpg", "buildings": tot, "flooded_buildings": fld, "environment": env, "sky": "yes", "flooded": flooded, "split": "train" if i < 7 else "test"})
+    pd.DataFrame(rows).to_csv(aifs_dir / "meta.csv", index=False)
+
+    ablation_cases = [
+        {"pyr_mode": "stride16"},
+        {"use_hf_laplacian": False, "use_peak_counter": False},
+        {"use_contact_ring": False, "graph_layers": 0, "use_physics_desc": False},
+        {"use_density_head": False, "use_ord_bridge": False, "use_cnt_feedback": False},
+        {"use_dfl_head": False, "use_bayes_hurdle": False, "use_kendall": False, "use_ema_eval": False, "use_temp_scaling": False},
+        {"use_gauss_count_ce": False, "use_dfl_loss": False, "tail_alpha": 0.0},
+    ]
+    for idx, ov in enumerate(ablation_cases):
+        cfg = ExperimentConfig(
+            dataset_name="aifloodsense",
+            model_name="floodgraph_hr_femto",
+            run_mode="train_and_eval",
+            use_cv=False,
+            exp_name=f"abl_{idx}",
+            local_dataset_dir=str(aifs_dir),
+            output_root=str(tmp_path / "out_abl"),
+            data_root=str(tmp_path / "data_abl"),
+            epochs=1,
+            batch_size=8,
+            eval_batch_size=8,
+            bootstrap_iters=10,
+            profile_warmup=1,
+            profile_iters=1,
+            save_checkpoint=False,
+            save_plots=False,
+            save_env_freeze=False,
+            device="cpu",
+            model_overrides={"vision_backbone": "tiny_cnn", "pretrained": False, **ov},
+        )
+        s = run_experiment(cfg)
+        for k, v in ov.items():
+            assert s["train_info"]["ablation_config"][k] == v
+        if ov.get("use_kendall") is False:
+            assert s["train_info"]["history"][-1]["kw"] == {"aux": 1.0, "cls": 1.0, "cnt": 1.0}
+        if ov.get("use_temp_scaling") is False:
+            assert s["train_info"]["temperature"] == 1.0
+

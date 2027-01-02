@@ -570,10 +570,28 @@ class _Timm4ScaleBackbone(nn.Module):
 
 
 class QuadScalePeakEvidencePyramid(nn.Module):
-    """4-scale top-down FPN fusing down to stride-4 (56x56 @224, 80x80 @320) with Laplacian sharpening."""
+    """4-scale top-down FPN fusing down to stride-4 (default), stride-8, or stride-16 with optional Laplacian sharpening."""
 
-    def __init__(self, c4: int, c8: int, c16: int, c32: int, fpn_dim: int = 128, s8_dim: int = 80, s4_dim: int = 48):
+    def __init__(
+        self,
+        c4: int,
+        c8: int,
+        c16: int,
+        c32: int,
+        fpn_dim: int = 128,
+        s8_dim: int = 80,
+        s4_dim: int = 48,
+        pyr_mode: str = "stride4",
+        use_hf_laplacian: bool = True,
+        use_contact_ring: bool = True,
+    ):
         super().__init__()
+        if pyr_mode not in {"stride4", "stride8", "stride16"}:
+            raise ValueError(f"Unknown pyr_mode='{pyr_mode}'. Choose from 'stride4', 'stride8', 'stride16'.")
+        self.pyr_mode = pyr_mode
+        self.use_hf_laplacian = bool(use_hf_laplacian)
+        self.use_contact_ring = bool(use_contact_ring)
+
         self.lat_32 = nn.Sequential(nn.Conv2d(c32, fpn_dim, 1, bias=False), nn.BatchNorm2d(fpn_dim), nn.SiLU(inplace=True))
         self.lat_16 = nn.Sequential(nn.Conv2d(c16, fpn_dim, 1, bias=False), nn.BatchNorm2d(fpn_dim), nn.SiLU(inplace=True))
         self.smooth_16 = nn.Sequential(
@@ -584,21 +602,30 @@ class QuadScalePeakEvidencePyramid(nn.Module):
             nn.BatchNorm2d(fpn_dim),
             nn.SiLU(inplace=True),
         )
-        self.lat_8 = nn.Sequential(nn.Conv2d(c8, s8_dim, 1, bias=False), nn.BatchNorm2d(s8_dim), nn.SiLU(inplace=True))
+        self.lat_8 = (
+            nn.Sequential(nn.Conv2d(c8, s8_dim, 1, bias=False), nn.BatchNorm2d(s8_dim), nn.SiLU(inplace=True))
+            if pyr_mode in {"stride4", "stride8"} else None
+        )
         self.up_16_8 = nn.Sequential(nn.Conv2d(fpn_dim, s8_dim, 1, bias=False), nn.BatchNorm2d(s8_dim), nn.SiLU(inplace=True))
 
-        self.lat_4 = nn.Sequential(nn.Conv2d(c4, s4_dim, 1, bias=False), nn.BatchNorm2d(s4_dim), nn.SiLU(inplace=True))
-        self.up_8_4 = nn.Sequential(nn.Conv2d(s8_dim, s4_dim, 1, bias=False), nn.BatchNorm2d(s4_dim), nn.SiLU(inplace=True))
-        # High-frequency Laplacian residual at stride-4 separates adjacent tiny aerial roofs
-        self.hf_gate_4 = nn.Sequential(
-            nn.Conv2d(s4_dim * 2, s4_dim, 1, bias=False),
-            nn.BatchNorm2d(s4_dim),
-            nn.SiLU(inplace=True),
-            nn.Conv2d(s4_dim, s4_dim, 3, padding=1, groups=s4_dim, bias=False),
-            nn.BatchNorm2d(s4_dim),
-            nn.SiLU(inplace=True),
+        self.lat_4 = (
+            nn.Sequential(nn.Conv2d(c4, s4_dim, 1, bias=False), nn.BatchNorm2d(s4_dim), nn.SiLU(inplace=True))
+            if pyr_mode == "stride4" else None
         )
-        # 4 interpretable semantic evidence channels at stride-4: [water, building, sky, context]
+        self.up_8_4 = nn.Sequential(nn.Conv2d(s8_dim, s4_dim, 1, bias=False), nn.BatchNorm2d(s4_dim), nn.SiLU(inplace=True))
+        # High-frequency Laplacian residual separates adjacent tiny aerial roofs
+        self.hf_gate_4 = (
+            nn.Sequential(
+                nn.Conv2d(s4_dim * 2, s4_dim, 1, bias=False),
+                nn.BatchNorm2d(s4_dim),
+                nn.SiLU(inplace=True),
+                nn.Conv2d(s4_dim, s4_dim, 3, padding=1, groups=s4_dim, bias=False),
+                nn.BatchNorm2d(s4_dim),
+                nn.SiLU(inplace=True),
+            )
+            if self.use_hf_laplacian else None
+        )
+        # 4 interpretable latent spatial evidence channels: [water, building, sky, context]
         self.ev_head = nn.Sequential(
             nn.Conv2d(s4_dim, 32, 1, bias=False),
             nn.BatchNorm2d(32),
@@ -609,19 +636,35 @@ class QuadScalePeakEvidencePyramid(nn.Module):
     def forward(self, f4: torch.Tensor, f8: torch.Tensor, f16: torch.Tensor, f32: torch.Tensor) -> Dict[str, torch.Tensor]:
         p32 = self.lat_32(f32)
         p16 = self.smooth_16(self.lat_16(f16) + F.interpolate(p32, size=f16.shape[-2:], mode="nearest"))
-        p8 = self.lat_8(f8) + F.interpolate(self.up_16_8(p16), size=f8.shape[-2:], mode="nearest")
-        p4_base = self.lat_4(f4) + F.interpolate(self.up_8_4(p8), size=f4.shape[-2:], mode="nearest")
+        if self.pyr_mode == "stride16":
+            p8 = self.up_16_8(p16)
+            p4_base = self.up_8_4(p8)
+        elif self.pyr_mode == "stride8":
+            assert self.lat_8 is not None
+            p8 = self.lat_8(f8) + F.interpolate(self.up_16_8(p16), size=f8.shape[-2:], mode="nearest")
+            p4_base = self.up_8_4(p8)
+        else:
+            assert self.lat_8 is not None and self.lat_4 is not None
+            p8 = self.lat_8(f8) + F.interpolate(self.up_16_8(p16), size=f8.shape[-2:], mode="nearest")
+            p4_base = self.lat_4(f4) + F.interpolate(self.up_8_4(p8), size=f4.shape[-2:], mode="nearest")
 
-        p4_low = F.interpolate(F.avg_pool2d(p4_base, kernel_size=2, stride=2), size=p4_base.shape[-2:], mode="nearest")
-        p4_hf = torch.abs(p4_base - p4_low)
-        p4 = p4_base + 0.5 * self.hf_gate_4(torch.cat([p4_base, p4_hf], dim=1))
+        if self.hf_gate_4 is not None:
+            p4_low = F.interpolate(F.avg_pool2d(p4_base, kernel_size=2, stride=2), size=p4_base.shape[-2:], mode="nearest")
+            p4_hf = torch.abs(p4_base - p4_low)
+            p4 = p4_base + 0.5 * self.hf_gate_4(torch.cat([p4_base, p4_hf], dim=1))
+        else:
+            p4 = p4_base
 
         ev_probs = torch.sigmoid(self.ev_head(p4))
         water, bldg, sky, ctx = ev_probs[:, 0:1], ev_probs[:, 1:2], ev_probs[:, 2:3], ev_probs[:, 3:4]
-        water_clean = water * (1.0 - sky.detach())
-        bldg_dil = F.max_pool2d(bldg, kernel_size=3, stride=1, padding=1)
-        contact_ring = (bldg_dil - bldg).clamp(min=0.0) * water_clean
-        ev_maps = torch.cat([water_clean, bldg, sky, ctx, contact_ring], dim=1)  # (B, 5, H4, W4)
+        if self.use_contact_ring:
+            water_clean = water * (1.0 - sky.detach())
+            bldg_dil = F.max_pool2d(bldg, kernel_size=3, stride=1, padding=1)
+            contact_ring = (bldg_dil - bldg).clamp(min=0.0) * water_clean
+        else:
+            water_clean = water
+            contact_ring = torch.zeros_like(water)
+        ev_maps = torch.cat([water_clean, bldg, sky, ctx, contact_ring], dim=1)  # (B, 5, H, W)
         return {"p4": p4, "p8": p8, "p16": p16, "p32": p32, "ev_maps": ev_maps}
 
 
@@ -662,6 +705,17 @@ class FloodGraphHRNet(nn.Module):
         ord_cols: Optional[Tuple[int, int, int]] = None,
         init_t1: float = 4.0,
         init_t2: float = 12.0,
+        pyr_mode: str = "stride4",
+        use_hf_laplacian: bool = True,
+        use_contact_ring: bool = True,
+        use_physics_desc: bool = True,
+        use_peak_counter: bool = True,
+        peak_sharpness: float = 10.0,
+        use_density_head: bool = True,
+        use_dfl_head: bool = True,
+        use_bayes_hurdle: bool = True,
+        use_cnt_feedback: bool = True,
+        use_ord_bridge: bool = True,
     ):
         super().__init__()
         self.node_dim = node_dim
@@ -669,6 +723,19 @@ class FloodGraphHRNet(nn.Module):
         self.max_count_bin = int(max(8, max_count_bin))
         self.has_slot2_train = bool(has_slot2_train)
         self.ord_cols = ord_cols
+        self.pyr_mode = str(pyr_mode)
+        self.use_hf_laplacian = bool(use_hf_laplacian)
+        self.use_contact_ring = bool(use_contact_ring)
+        self.use_physics_desc = bool(use_physics_desc)
+        self.use_peak_counter = bool(use_peak_counter)
+        self.peak_sharpness = float(peak_sharpness)
+        self.use_density_head = bool(use_density_head)
+        self.use_dfl_head = bool(use_dfl_head)
+        self.use_bayes_hurdle = bool(use_bayes_hurdle)
+        self.use_cnt_feedback = bool(use_cnt_feedback)
+        self.use_ord_bridge = bool(use_ord_bridge)
+        if not (self.use_density_head or self.use_dfl_head):
+            raise ValueError("At least one of use_density_head or use_dfl_head must be True.")
 
         if vision_backbone == "tiny_cnn":
             self.vision = _TinyCNN4Scale()
@@ -678,8 +745,11 @@ class FloodGraphHRNet(nn.Module):
         self.pyramid = QuadScalePeakEvidencePyramid(
             c4=self.vision.c4, c8=self.vision.c8, c16=self.vision.c16, c32=self.vision.c32,
             fpn_dim=fpn_dim, s8_dim=s8_dim, s4_dim=s4_dim,
+            pyr_mode=self.pyr_mode,
+            use_hf_laplacian=self.use_hf_laplacian,
+            use_contact_ring=self.use_contact_ring,
         )
-        # 5 semantic region nodes pooled at stride-4
+        # 5 latent region nodes pooled at pyramid output stride
         self.ev_node_proj = nn.Sequential(nn.Linear(s4_dim + 3, node_dim), nn.LayerNorm(node_dim), nn.GELU())
         self.node_type_emb = nn.Parameter(torch.zeros(1, 5, node_dim))
         nn.init.trunc_normal_(self.node_type_emb, std=0.02)
@@ -697,8 +767,9 @@ class FloodGraphHRNet(nn.Module):
             [EvidenceGraphLayer(node_dim=node_dim, n_nodes=self.N_NODES, dropout=dropout * 0.5) for _ in range(graph_layers)]
         )
 
-        # Stride-4 peak-enhanced density head (auto-initialized to sum ~0.8 buildings regardless of img_size!)
-        n_cells = float(max(16, (img_size // 4) ** 2))
+        # Peak-enhanced density head (auto-initialized to sum ~0.8 buildings regardless of img_size or pyr_mode!)
+        stride = 4 if self.pyr_mode == "stride4" else (8 if self.pyr_mode == "stride8" else 16)
+        n_cells = float(max(16, (img_size // stride) ** 2))
         init_bias = math.log(math.expm1(0.8 / n_cells))
         self.density_stem = nn.Sequential(
             nn.Conv2d(s4_dim + 5, 48, 3, padding=1, bias=False),
@@ -709,7 +780,6 @@ class FloodGraphHRNet(nn.Module):
         self.dens_film_beta = nn.Linear(node_dim * 3, 48)
         self.density_out = nn.Conv2d(48, 2, 1)
         nn.init.constant_(self.density_out.bias, init_bias)
-        # Learnable peak residual blend (combines raw density integral + soft local-max peak count)
         self.peak_alpha = nn.Parameter(torch.zeros(2))
 
         self.img_flood_head = nn.Sequential(nn.Linear(g_raw_dim, 64), nn.GELU(), nn.Linear(64, 1))
@@ -719,14 +789,16 @@ class FloodGraphHRNet(nn.Module):
 
         n_bins = self.max_count_bin + 1
         self.register_buffer("bin_values", torch.arange(n_bins, dtype=torch.float32))
-        # Direct count-distribution heads receiving global + peak/density stats + refined query!
         cnt_ctx_dim = node_dim * 2 + 6
         self.dfl_flooded = nn.Sequential(nn.Linear(cnt_ctx_dim, 128), nn.GELU(), nn.Dropout(dropout * 0.5), nn.Linear(128, n_bins))
         self.dfl_non_flooded = nn.Sequential(nn.Linear(cnt_ctx_dim, 128), nn.GELU(), nn.Dropout(dropout * 0.5), nn.Linear(128, n_bins))
         self.alg_dfl_gate = nn.Parameter(torch.zeros(2))
 
         self.cnt_feedback = nn.Sequential(nn.Linear(4, node_dim), nn.LayerNorm(node_dim), nn.GELU())
-        self.ord_bridge = OrdinalDensityBridge(q_dim=node_dim, init_t1=init_t1, init_t2=init_t2) if ord_cols is not None else None
+        self.ord_bridge = (
+            OrdinalDensityBridge(q_dim=node_dim, init_t1=init_t1, init_t2=init_t2)
+            if (ord_cols is not None and self.use_ord_bridge) else None
+        )
 
         self.trunk = nn.Sequential(
             nn.Linear(node_dim * 3 + node_dim // 2, hidden_dim),
@@ -747,6 +819,8 @@ class FloodGraphHRNet(nn.Module):
         ev_max = ev_maps.amax(dim=(-2, -1))
         ev_std = ev_maps.flatten(2).std(dim=-1)
         phys_vec = _compute_physics_descriptor(ev_maps)
+        if not self.use_physics_desc:
+            phys_vec = torch.zeros_like(phys_vec)
 
         node_feats = []
         for k in range(5):
@@ -765,22 +839,27 @@ class FloodGraphHRNet(nn.Module):
         gamma = 1.0 + 0.5 * torch.tanh(self.dens_film_gamma(d_ctx)).unsqueeze(-1).unsqueeze(-1)
         beta = 0.5 * self.dens_film_beta(d_ctx).unsqueeze(-1).unsqueeze(-1)
         raw_d = self.density_out(d_feat * gamma + beta).float().clamp(min=-12.0, max=2.0)
-        d_map = F.softplus(raw_d)  # (B, 2, H4, W4) fp32 prevents GRN/fp16 spikes over 3k-9k cells
+        d_map = F.softplus(raw_d)  # (B, 2, H, W) fp32 prevents GRN/fp16 spikes over 3k-9k cells
 
-        # Differentiable soft local-max peak map isolates discrete roof centers
-        d_avg = F.avg_pool2d(d_map, kernel_size=3, stride=1, padding=1)
-        peak_map = d_map * torch.sigmoid(10.0 * (d_map - d_avg))
+        if self.use_peak_counter:
+            d_avg = F.avg_pool2d(d_map, kernel_size=3, stride=1, padding=1)
+            peak_map = d_map * torch.sigmoid(self.peak_sharpness * (d_map - d_avg))
+            sum_peak = peak_map.sum(dim=(-2, -1))
+            alpha_p = torch.sigmoid(self.peak_alpha).float().view(1, 2)
+        else:
+            sum_peak = torch.zeros_like(d_map.sum(dim=(-2, -1)))
+            alpha_p = torch.zeros((1, 2), device=d_map.device, dtype=torch.float32)
+
         sum_raw = d_map.sum(dim=(-2, -1))
-        sum_peak = peak_map.sum(dim=(-2, -1))
-        alpha_p = torch.sigmoid(self.peak_alpha).float().view(1, 2)
         alg_raw = sum_raw + alpha_p * sum_peak
-        # Smooth C-inf upper bound at train max_count_bin (exact identity below cap; kills 328/972 spikes!)
         cap = float(self.max_count_bin)
         alg_counts = (alg_raw - F.softplus(alg_raw - cap)).clamp(min=0.0)
         d_stats = torch.cat(
             [torch.log1p(sum_raw.clamp(max=cap * 2.0)), torch.log1p(sum_peak.clamp(max=cap * 2.0)), d_map.amax(dim=(-2, -1))],
             dim=-1,
         )  # (B, 6)
+        if not self.use_density_head:
+            d_stats = torch.zeros_like(d_stats)
 
         return {
             "ev_nodes": ev_nodes,
@@ -828,22 +907,37 @@ class FloodGraphHRNet(nn.Module):
         dfl_f = (F.softmax(lf.float(), dim=-1) * bv).sum(dim=-1)
         dfl_n = (F.softmax(ln.float(), dim=-1) * bv).sum(dim=-1)
 
-        gf, gn = torch.sigmoid(self.alg_dfl_gate[0]), torch.sigmoid(self.alg_dfl_gate[1])
-        raw_f = gf * alg_c[:, 0].float() + (1.0 - gf) * dfl_f
-        raw_n = (gn * alg_c[:, 1].float() + (1.0 - gn) * dfl_n) if self.has_slot2_train else alg_c[:, 1].float()
+        if self.use_density_head and self.use_dfl_head:
+            gf, gn = torch.sigmoid(self.alg_dfl_gate[0]), torch.sigmoid(self.alg_dfl_gate[1])
+            raw_f = gf * alg_c[:, 0].float() + (1.0 - gf) * dfl_f
+            raw_n = (gn * alg_c[:, 1].float() + (1.0 - gn) * dfl_n) if self.has_slot2_train else alg_c[:, 1].float()
+        elif self.use_density_head:
+            raw_f = alg_c[:, 0].float()
+            raw_n = alg_c[:, 1].float()
+        else:
+            raw_f = dfl_f
+            raw_n = dfl_n
 
-        p_img_fld = torch.sigmoid(img_fld_l.float())
-        pt, pf, pn = torch.sigmoid(hurdle_l[:, 0].float()), torch.sigmoid(hurdle_l[:, 1].float()), torch.sigmoid(hurdle_l[:, 2].float())
-        pred_fld = p_img_fld * pt * pf * raw_f
-        pred_nf = pt * pn * raw_n
+        if self.use_bayes_hurdle:
+            p_img_fld = torch.sigmoid(img_fld_l.float())
+            pt, pf, pn = torch.sigmoid(hurdle_l[:, 0].float()), torch.sigmoid(hurdle_l[:, 1].float()), torch.sigmoid(hurdle_l[:, 2].float())
+            pred_fld = p_img_fld * pt * pf * raw_f
+            pred_nf = pt * pn * raw_n
+        else:
+            pred_fld = raw_f
+            pred_nf = raw_n
         pred_tot = pred_fld + pred_nf
 
-        tot_d, fld_d, nf_d = pred_tot.detach(), pred_fld.detach(), pred_nf.detach()
-        cnt_feats = torch.stack(
-            [torch.log1p(tot_d) / 4.0, torch.log1p(fld_d) / 4.0, torch.log1p(nf_d) / 4.0, fld_d / (tot_d + 1e-3)],
-            dim=-1,
-        ).to(dtype=q_ref.dtype)
-        q_fb = q_ref + 0.25 * self.cnt_feedback(cnt_feats)
+        if self.use_cnt_feedback:
+            tot_d, fld_d, nf_d = pred_tot.detach(), pred_fld.detach(), pred_nf.detach()
+            cnt_feats = torch.stack(
+                [torch.log1p(tot_d) / 4.0, torch.log1p(fld_d) / 4.0, torch.log1p(nf_d) / 4.0, fld_d / (tot_d + 1e-3)],
+                dim=-1,
+            ).to(dtype=q_ref.dtype)
+            q_fb = q_ref + 0.25 * self.cnt_feedback(cnt_feats)
+        else:
+            tot_d = pred_tot.detach()
+            q_fb = q_ref
 
         h = self.trunk(torch.cat([q_fb, ev_summary, v_g * t, p_emb], dim=-1))
         logits = self.cls_head(h)
@@ -894,6 +988,22 @@ class FloodGraphHRModel(BaseVQAModel):
         self.use_d4_nadir_aug = bool(preset.get("use_d4_nadir_aug", True)) and (getattr(cfg, "dataset_name", "") in {"floodnet", "rescuenet"})
         self.aug_noise_std = float(preset.get("aug_noise_std", 0.01 if self.use_d4_nadir_aug else 0.0))
         self.target_img_bs = int(preset.get("target_img_bs", 16))
+        # Clean ablation switches (all default to exact champion config!)
+        self.pyr_mode = str(preset.get("pyr_mode", "stride4"))
+        self.use_hf_laplacian = bool(preset.get("use_hf_laplacian", True))
+        self.use_contact_ring = bool(preset.get("use_contact_ring", True))
+        self.use_physics_desc = bool(preset.get("use_physics_desc", True))
+        self.graph_layers = int(preset.get("graph_layers", 2))
+        self.use_peak_counter = bool(preset.get("use_peak_counter", True))
+        self.peak_sharpness = float(preset.get("peak_sharpness", 10.0))
+        self.use_density_head = bool(preset.get("use_density_head", True))
+        self.use_dfl_head = bool(preset.get("use_dfl_head", True))
+        self.use_bayes_hurdle = bool(preset.get("use_bayes_hurdle", True))
+        self.use_cnt_feedback = bool(preset.get("use_cnt_feedback", True))
+        self.use_ord_bridge = bool(preset.get("use_ord_bridge", True))
+        self.use_gauss_count_ce = bool(preset.get("use_gauss_count_ce", True))
+        self.use_dfl_loss = bool(preset.get("use_dfl_loss", True))
+        self.use_kendall = bool(preset.get("use_kendall", True))
         self.temperature: float = 1.0
 
         self.tokenizer: Optional[SimpleWordTokenizer] = None
@@ -944,13 +1054,24 @@ class FloodGraphHRModel(BaseVQAModel):
                 hidden_dim=int(self.preset.get("hidden_dim", 192)),
                 embed_dim=int(self.preset.get("embed_dim", 64)),
                 lstm_hidden=int(self.preset.get("lstm_hidden", 96)),
-                graph_layers=int(self.preset.get("graph_layers", 2)),
+                graph_layers=self.graph_layers,
                 dropout=float(self.preset.get("dropout", 0.2)),
                 max_count_bin=self.max_count_bin,
                 has_slot2_train=self.has_slot2_train,
                 ord_cols=self._ord_cols(),
                 init_t1=self.init_t1,
                 init_t2=self.init_t2,
+                pyr_mode=self.pyr_mode,
+                use_hf_laplacian=self.use_hf_laplacian,
+                use_contact_ring=self.use_contact_ring,
+                use_physics_desc=self.use_physics_desc,
+                use_peak_counter=self.use_peak_counter,
+                peak_sharpness=self.peak_sharpness,
+                use_density_head=self.use_density_head,
+                use_dfl_head=self.use_dfl_head,
+                use_bayes_hurdle=self.use_bayes_hurdle,
+                use_cnt_feedback=self.use_cnt_feedback,
+                use_ord_bridge=self.use_ord_bridge,
             ).to(self.device)
 
     def _amp_ctx(self):
@@ -1019,9 +1140,37 @@ class FloodGraphHRModel(BaseVQAModel):
 
         ord_cols = self._ord_cols()
         pinfo = self.parameter_summary()
+        stride = 4 if self.pyr_mode == "stride4" else (8 if self.pyr_mode == "stride8" else 16)
+        ablation_cfg = {
+            "vision_backbone": self.preset.get("vision_backbone", "convnext_atto.d2_in1k"),
+            "img_size": self.img_size,
+            "pyr_mode": self.pyr_mode,
+            "use_hf_laplacian": self.use_hf_laplacian,
+            "use_contact_ring": self.use_contact_ring,
+            "use_physics_desc": self.use_physics_desc,
+            "graph_layers": self.graph_layers,
+            "use_peak_counter": self.use_peak_counter,
+            "peak_sharpness": self.peak_sharpness,
+            "use_density_head": self.use_density_head,
+            "use_dfl_head": self.use_dfl_head,
+            "use_bayes_hurdle": self.use_bayes_hurdle,
+            "use_cnt_feedback": self.use_cnt_feedback,
+            "use_ord_bridge": self.use_ord_bridge,
+            "use_gauss_count_ce": self.use_gauss_count_ce,
+            "use_dfl_loss": self.use_dfl_loss,
+            "tail_alpha": self.tail_alpha,
+            "count_gauss_sigma": self.count_gauss_sigma,
+            "density_l1_reg": self.density_l1_reg,
+            "use_kendall": self.use_kendall,
+            "use_d4_nadir_aug": self.use_d4_nadir_aug,
+            "use_ema_eval": self.use_ema_eval,
+            "use_temp_scaling": self.use_temp_scaling,
+        }
         print(
             f"[{self.model_name}] Params: {pinfo['params_total_m']}M ({pinfo['est_size_mb']} MB fp32) "
-            f"| img={self.img_size} stride-4 ({self.img_size//4}x{self.img_size//4}) | peak+tail+gaussCE(s={self.count_gauss_sigma})",
+            f"| img={self.img_size} {self.pyr_mode} ({self.img_size//stride}x{self.img_size//stride}) "
+            f"| peak={self.use_peak_counter} gCE={self.use_gauss_count_ce}(s={self.count_gauss_sigma}) "
+            f"egr={self.graph_layers} bh={self.use_bayes_hurdle} ord={self.use_ord_bridge} kendall={self.use_kendall}",
             flush=True,
         )
 
@@ -1124,7 +1273,7 @@ class FloodGraphHRModel(BaseVQAModel):
                     cls_valid = cls_t != -100
                     if cls_valid.any():
                         ce_term = F.cross_entropy(out["logits"], cls_t, ignore_index=-100, label_smoothing=self.label_smoothing)
-                        if ord_cols is not None:
+                        if ord_cols is not None and self.use_ord_bridge:
                             lo_i, md_i, hi_i = ord_cols
                             is_ord = (cls_t == lo_i) | (cls_t == md_i) | (cls_t == hi_i)
                             if out["dens_gate_logit"] is not None:
@@ -1157,38 +1306,45 @@ class FloodGraphHRModel(BaseVQAModel):
                             tw = (1.0 + self.tail_alpha * (torch.log1p(y_s.float()) / max(0.5, log_p75))).clamp(1.0, 2.5)
                             huber_sum = huber_sum + (tw * F.smooth_l1_loss(pred_s.float(), y_s.float(), beta=1.0, reduction="none")).sum()
                             log_sum = log_sum + F.smooth_l1_loss(torch.log1p(pred_s.float()), torch.log1p(y_s.float()), beta=0.35, reduction="sum")
-                            hurdle_sum = hurdle_sum + F.binary_cross_entropy_with_logits(
-                                out["hurdle_logits"][sm, slot_id].float(), (y_s > 0.0).float(), reduction="sum"
-                            )
+                            if self.use_bayes_hurdle:
+                                hurdle_sum = hurdle_sum + F.binary_cross_entropy_with_logits(
+                                    out["hurdle_logits"][sm, slot_id].float(), (y_s > 0.0).float(), reduction="sum"
+                                )
                             if slot_id == 1:
-                                dfl_sum = dfl_sum + _dfl_loss(dfl_f[sm], y_s, self.max_count_bin) * n_sm
-                                gauss_sum = gauss_sum + _soft_gaussian_count_ce(dfl_f[sm], y_s, self.max_count_bin, self.count_gauss_sigma).sum()
+                                if self.use_dfl_head and self.use_dfl_loss:
+                                    dfl_sum = dfl_sum + _dfl_loss(dfl_f[sm], y_s, self.max_count_bin) * n_sm
+                                if self.use_dfl_head and self.use_gauss_count_ce:
+                                    gauss_sum = gauss_sum + _soft_gaussian_count_ce(dfl_f[sm], y_s, self.max_count_bin, self.count_gauss_sigma).sum()
                             elif slot_id == 2:
-                                dfl_sum = dfl_sum + _dfl_loss(dfl_n[sm], y_s, self.max_count_bin) * n_sm
-                                gauss_sum = gauss_sum + _soft_gaussian_count_ce(dfl_n[sm], y_s, self.max_count_bin, self.count_gauss_sigma).sum()
+                                if self.use_dfl_head and self.use_dfl_loss:
+                                    dfl_sum = dfl_sum + _dfl_loss(dfl_n[sm], y_s, self.max_count_bin) * n_sm
+                                if self.use_dfl_head and self.use_gauss_count_ce:
+                                    gauss_sum = gauss_sum + _soft_gaussian_count_ce(dfl_n[sm], y_s, self.max_count_bin, self.count_gauss_sigma).sum()
                         denom = float(max(1, cnt_n))
                         cnt_term = 0.5 * (huber_sum / denom) / cnt_scale + 0.35 * (log_sum / denom)
                         aux_term = aux_term + 0.25 * (dfl_sum / denom) + 0.30 * (gauss_sum / denom) + 0.4 * (hurdle_sum / denom)
 
-                    fld_known = img_is_fld >= 0
-                    if fld_known.any():
-                        aux_term = aux_term + 0.4 * F.binary_cross_entropy_with_logits(
-                            out["img_flood_logit"][fld_known].float(), img_is_fld[fld_known].float()
-                        )
-                    for mask_zero in (img_is_fld == 0, img_has_fb == 0):
-                        if mask_zero.any():
-                            aux_term = aux_term + (0.2 / cnt_scale) * F.smooth_l1_loss(
-                                out["pred_flooded"][mask_zero], torch.zeros_like(out["pred_flooded"][mask_zero]), beta=0.5
+                    if self.use_bayes_hurdle:
+                        fld_known = img_is_fld >= 0
+                        if fld_known.any():
+                            aux_term = aux_term + 0.4 * F.binary_cross_entropy_with_logits(
+                                out["img_flood_logit"][fld_known].float(), img_is_fld[fld_known].float()
                             )
-                    yes_fb = img_has_fb == 1
-                    if yes_fb.any():
-                        aux_term = aux_term + 0.15 * F.binary_cross_entropy_with_logits(
-                            out["hurdle_logits"][yes_fb, 1].float(), torch.ones_like(out["hurdle_logits"][yes_fb, 1].float())
-                        )
-                    if self.density_l1_reg > 0.0:
+                        for mask_zero in (img_is_fld == 0, img_has_fb == 0):
+                            if mask_zero.any():
+                                aux_term = aux_term + (0.2 / cnt_scale) * F.smooth_l1_loss(
+                                    out["pred_flooded"][mask_zero], torch.zeros_like(out["pred_flooded"][mask_zero]), beta=0.5
+                                )
+                        yes_fb = img_has_fb == 1
+                        if yes_fb.any():
+                            aux_term = aux_term + 0.15 * F.binary_cross_entropy_with_logits(
+                                out["hurdle_logits"][yes_fb, 1].float(), torch.ones_like(out["hurdle_logits"][yes_fb, 1].float())
+                            )
+                    if self.use_density_head and self.density_l1_reg > 0.0:
                         aux_term = aux_term + (self.density_l1_reg / cnt_scale) * out["alg_counts"].float().mean()
-                    # Keep pre-cap density integral below train max_count_bin with alive gradient
-                    aux_term = aux_term + (0.05 / cnt_scale) * F.relu(out["alg_counts_raw"].float() - float(self.max_count_bin)).mean()
+                    if self.use_density_head:
+                        # Keep pre-cap density integral below train max_count_bin with alive gradient
+                        aux_term = aux_term + (0.05 / cnt_scale) * F.relu(out["alg_counts_raw"].float() - float(self.max_count_bin)).mean()
 
                     if cls_valid.any():
                         is_corr = (out["logits"].detach().argmax(dim=-1)[cls_valid] == cls_t[cls_valid]).float()
@@ -1200,11 +1356,14 @@ class FloodGraphHRModel(BaseVQAModel):
                                 is_corr_c = (out[head_key][sm].detach().round() == num_t[sm].round()).float()
                                 aux_term = aux_term + 0.1 * F.binary_cross_entropy_with_logits(out["conf_logit"][sm], is_corr_c)
 
-                    loss = (
-                        self.net.kendall.combine("cls", ce_term, is_regression=False)
-                        + self.net.kendall.combine("cnt", cnt_term, is_regression=True)
-                        + self.net.kendall.combine("aux", aux_term, is_regression=True)
-                    )
+                    if self.use_kendall:
+                        loss = (
+                            self.net.kendall.combine("cls", ce_term, is_regression=False)
+                            + self.net.kendall.combine("cnt", cnt_term, is_regression=True)
+                            + self.net.kendall.combine("aux", aux_term, is_regression=True)
+                        )
+                    else:
+                        loss = ce_term + cnt_term + aux_term
 
                 if loss.requires_grad:
                     prev_scale = scaler.get_scale() if scaler.is_enabled() else 1.0
@@ -1230,7 +1389,7 @@ class FloodGraphHRModel(BaseVQAModel):
                 "ce": round(r_ce / max(1, n_batches), 4),
                 "cnt": round(r_cnt / max(1, n_batches), 4),
                 "epoch_sec": round(time.perf_counter() - t0, 2),
-                "kw": self.net.kendall.current_weights(),
+                "kw": self.net.kendall.current_weights() if self.use_kendall else {"aux": 1.0, "cls": 1.0, "cnt": 1.0},
             }
             if val_samples:
                 orig_net = self.net
@@ -1291,6 +1450,7 @@ class FloodGraphHRModel(BaseVQAModel):
             "count_scale": round(cnt_scale, 3),
             "max_count_bin": self.max_count_bin,
             "vocab_size": len(self.tokenizer),
+            "ablation_config": ablation_cfg,
             "history": history,
         }
 
